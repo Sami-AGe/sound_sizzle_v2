@@ -117,6 +117,64 @@ def build_negative_prompt() -> str:
 NEGATIVE_PROMPT = build_negative_prompt()
 
 
+# SD1.5 (MeinaMix) uses CLIP, which reads at most 75 prompt tokens. About
+# 1.35 tokens = 1 word, so keep prompts at ~55 words. The end of a longer
+# prompt is cut off by the model. Long storyboard text stays in the JSON.
+PROMPT_WORD_BUDGET = 55
+
+
+def _split_tags(text: str) -> list:
+    """Splits a comma prompt into clean tags and drops repeats (case-insensitive)."""
+    tags, seen = [], set()
+    for chunk in (text or "").split(","):
+        c = " ".join(chunk.split())
+        if not c:
+            continue
+        key = c.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        tags.append(c)
+    return tags
+
+
+def _trim_to_budget(tags: list, budget: int = PROMPT_WORD_BUDGET) -> list:
+    """Keeps tags in order until the word budget is full."""
+    kept, total = [], 0
+    for tag in tags:
+        n = len(tag.split())
+        if kept and total + n > budget:
+            continue
+        kept.append(tag)
+        total += n
+    return kept
+
+
+def _compact_prompt(text: str, anchor=None, lead_tags=None, tail_tags=None,
+                    budget: int = PROMPT_WORD_BUDGET):
+    """Shortens a prompt to the CLIP budget and puts the character early.
+
+    Order: lead tags (shot, pose), character anchor, scene text, tail tags
+    (style, palette). The anchor is near the front so it is never cut off.
+    Returns (prompt, word_count).
+    """
+    anchor_tags = []
+    if anchor is not None and getattr(anchor, "short_anchor_text", None):
+        anchor_tags = _split_tags(anchor.short_anchor_text)
+    anchor_pieces = {t.lower() for t in anchor_tags}
+
+    ordered = [t for t in (lead_tags or []) if t and str(t).strip()]
+    ordered.extend(anchor_tags)
+    for tag in _split_tags(text):
+        if tag.lower() in anchor_pieces:
+            continue
+        ordered.append(tag)
+    ordered.extend(t for t in (tail_tags or []) if t and str(t).strip())
+
+    prompt = ", ".join(_trim_to_budget(_split_tags(", ".join(ordered)), budget))
+    return prompt, len(prompt.split())
+
+
 def resolve_prompt_tokens(raw_prompt: str, anchor) -> str:
     """
     Substitutes {character_anchor} and {style_anchor} tokens in frame prompts.
@@ -356,8 +414,10 @@ def generate_all_frames_fast(
                 f"({frame_directive.type}) @ seed={frame_seed}", "info")
 
             try:
-                full_prompt = (f"{style_info['trigger_word']}, {resolved_prompt}"
-                               if style_info.get("trigger_word") else resolved_prompt)
+                full_prompt, _ = _compact_prompt(
+                    resolved_prompt, anchor,
+                    lead_tags=[style_info.get("trigger_word")],
+                )
                 generated_image = client.text_to_image(
                     prompt=full_prompt,
                     model=TEXT_TO_IMAGE_MODEL,
@@ -559,21 +619,14 @@ def generate_all_frames_quality(
                     # The storyboard's camera and pose fields were never sent to
                     # the model, so every keyframe came out as a close-up
                     # portrait. Add them when the prompt does not have them.
-                    prompt_lower = resolved_prompt.lower()
-                    extra = []
-                    camera_angle = (frame_directive.camera_angle or "").strip()
-                    subject_pose = (frame_directive.subject_pose or "").strip()
-                    if camera_angle and camera_angle.lower() not in prompt_lower:
-                        extra.append(camera_angle)
-                    if subject_pose and subject_pose.lower() not in prompt_lower:
-                        extra.append(subject_pose)
-                    if extra:
-                        resolved_prompt = f"{resolved_prompt}, {', '.join(extra)}"
-                    full_prompt = (
-                        f"{resolved_prompt}, {style_trigger}, "
-                        f"{scene.color_palette}, illustration, stylized"
+                    full_prompt, prompt_words = _compact_prompt(
+                        resolved_prompt, anchor,
+                        lead_tags=[frame_directive.camera_angle,
+                                   frame_directive.subject_pose],
+                        tail_tags=[style_trigger, scene.color_palette, "illustration"],
                     )
                     recorded_prompt = full_prompt
+                    print(f"[Stage 3] Keyframe prompt ({prompt_words} words): {full_prompt}")
                     if _is_valid_seed_override(user_seed_override):
                         keyframe_seed = int(user_seed_override)
                     elif scene.scene_seed is not None:
@@ -609,11 +662,13 @@ def generate_all_frames_quality(
                     )
 
                 elif frame_directive.type == FrameType.CONTINUATION:
-                    cont_prompt = frame_directive.modifier_prompt or "subtle motion"
-                    if anchor is not None:
-                        cont_prompt += f", {anchor.short_anchor_text}"
-                    cont_prompt += f", {scene.color_palette}, {style_trigger}"
+                    cont_text = frame_directive.modifier_prompt or "subtle motion"
+                    cont_prompt, prompt_words = _compact_prompt(
+                        cont_text, anchor,
+                        tail_tags=[scene.color_palette, style_trigger],
+                    )
                     recorded_prompt = cont_prompt
+                    print(f"[Stage 3] Continuation prompt ({prompt_words} words): {cont_prompt}")
 
                     # Storyboard motion-scaled strength wins, clamped to 0.50-0.88
                     if frame_directive.strength is not None:
