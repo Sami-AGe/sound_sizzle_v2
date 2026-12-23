@@ -1,9 +1,13 @@
 # AudioStory — Handoff for Continuing Implementation
 
 Date: 2026-12-23
-Workspace branch: `freebuff/c39afeda63111da0f44f677b`
-Base: GitHub `main` commit `628f0e2` (v38).
-All changes are **uncommitted** in the workspace.
+Base: GitHub `main` commit `628f0e2` (v38, old repo `Sami-AGe/sound_sizzle_fyp`).
+
+**Status update (end of session):** all v39 changes are committed (`8e23db5` plus a follow-up
+verification/fix commit) and pushed to the new repository
+**https://github.com/Sami-AGe/sound_sizzle_v2** (branch `main`, local remote `v2`).
+The old repository `sound_sizzle_fyp` was not changed.
+See the "Checks" section at the bottom for what was verified after this handoff was written.
 
 ## Scope (agreed)
 
@@ -170,12 +174,22 @@ Deferred (not started, by decision): loop mode, better audio analysis (Demucs + 
 
 ## Not Yet Checked
 
-- Full app start/import and route registration for `backend/main.py` (test was interrupted by user; no code error seen).
-- `job_manager` persistence test in venv (test harness used a wrong attribute `jm.OUTPUT_DIR`; use `os.environ["OUTPUT_DIR"] = tmpdir` and `_jobs.clear()` for the test).
-- `stage3_images` runtime (needs ComfyUI; import may attempt a health check unless `USE_COMFYUI=true`/`COMFYUI_HOST` points to a closed local port).
-- `stage4_video` runtime and FFmpeg interpolation (FFmpeg is **not installed** in the sandbox; MoviePy/OpenCV were installed in `.venv` for import checks but no video was rendered).
-- Real API keys (Gemini, Groq) and ComfyUI are unavailable. No end-to-end run was done.
+- Real API keys (Gemini, Groq) and ComfyUI are unavailable. No full end-to-end run with real services was done.
 - Frontend UI was not opened in a browser. Layout, buttons, thumbnails, resume flow and jobs list need checking in the UI.
+- A full 30 s render in one process was not tested (sandbox memory limit).
+
+## Follow-up fixes after sandbox verification (second commit)
+
+- `backend/stages/stage4_video.py`: MoviePy 2 removed `fl_image`; `apply_mood_grade()` now uses
+  `image_transform()` (falls back to `fl_image` on MoviePy 1.x). Before this fix the mood-grade path
+  would fail on MoviePy 2.x.
+- `backend/interpolation.py`: `ffmpeg_path()` now falls back to MoviePy's bundled binary
+  (`imageio_ffmpeg.get_ffmpeg_exe()`) when `ffmpeg` is not on PATH. Interpolation therefore works
+  when MoviePy 2 is installed, even without a system FFmpeg install.
+- `backend/main.py`: replaced inline `__import__("interpolation")` and `__import__("time")` with normal
+  imports; updated the module docstring endpoint list.
+- Docs updated: `CURRENT_STATE.md` (v39 section), `README.md` (architecture, API, env vars, features, UI),
+  `HANDOFF.md` (v39 note at the top).
 
 ## Sandbox Notes
 
@@ -184,16 +198,33 @@ Deferred (not started, by decision): loop mode, better audio analysis (Demucs + 
 - FFmpeg binary is not available.
 - To run the real backend use Python 3.12 and install full `requirements.txt` (includes `torch`, `openai-whisper`, `librosa`, `moviepy`, etc.); run from `backend/` because imports are flat (`from director import ...`, `from stages...`).
 
+## Verified in sandbox after this handoff was written
+
+1. `backend/main.py` imports with stubs (librosa/whisper/groq) and registers all routes. `/config` returns
+   the expected options and `ffmpeg_available: false` on PATH-only check (now true via bundled binary).
+2. `job_manager` tested with a temp `OUTPUT_DIR`: persist, reload, orphan `running` → `interrupted` +
+   `resumable=True`, `mark_interrupted`, completed jobs stay completed, `list_jobs()` fields correct.
+3. `main.py` → `pipeline.run_pipeline` / `resume_pipeline` signatures and saved `params` keys match.
+4. Stage 3 tested with a fake ComfyUI client: fast and quality both generate 4/4 frames; a simulated drop
+   on frame 2 raises `FrameGenerationError`, saves a checkpoint with frame 1 only and no placeholder;
+   resuming that job makes only 3 new ComfyUI calls and completes 4/4 frames.
+   Fast/quality swap is driven by `storyboard.generation_mode` (Stage 2 sets it).
+5. Stage 4 tested with MoviePy 2.1.2 + bundled FFmpeg: rendered a 10 s 1080×1080 30 fps MP4 with audio,
+   both with `interpolation=True` (FFmpeg `minterpolate` path) and `interpolation=False`. Output files were
+   checked with FFmpeg: duration 10.00 s, 1080×1080, audio stream present.
+   Note: rendering several videos in one process hit the sandbox memory limit (all clips are held in RAM,
+   as in v38). One job per process run is fine on a normal machine; a 30 s clip holds ~900 frames at 1080².
+6. Frontend request names checked by grep: `/generate` sends `clip_length`, `density`, `interpolation`;
+   thumbnails use `/jobs/{id}/frames/{n}`; `/jobs` and `/jobs/{id}/resume` are called as the backend expects.
+
 ## Remaining Work for Next Model
 
-1. Run the app once with full deps (or at least import `main` with stubs) and confirm all routes:
-   `/generate`, `/config`, `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/frames/{frame_number}`, `/jobs/{job_id}/resume`, `/stream/{job_id}`, `/download/{job_id}`, `/test/stage1`, `/test/stage2`.
-2. Check `job_manager` reload behavior with a temp `OUTPUT_DIR` (orphan `running`/`pending` → `interrupted`, `resumable=True`; `list_jobs()` fields).
-3. Verify `main.py` calls to `pipeline.run_pipeline` / `resume_pipeline` match their current signatures, and saved job `params` keys match what `resume_pipeline` reads.
-4. Check `stage3_images.py` checkpoint restore path and that `FrameGenerationError` is raised/imported consistently in `pipeline.py`.
-5. Check `stage4_video.py` with real FFmpeg and MoviePy 2.2.1 (the sandbox installed MoviePy 2.x; project code may target 1.x API — check imports/method names).
-6. Open the frontend in a browser and test: clip length switch (including slicer window), all 4 density buttons, interpolation toggle, upload/generate flow, thumbnail strip, ETA, interrupted/resume panel, jobs list open/resume. Confirm `/jobs/{id}/frames/{n}` auth/URL matches `API_BASE` (`http://localhost:8000` fallback).
-7. Confirm `generateVideo` sends `clip_length`, `density`, `interpolation`; backend `/generate` expects those exact names. Confirm `testStage2` fields match `/test/stage2`.
-8. Consider removing the unused old `_enforce_frame_distribution` / `_rebalance_frame_timestamps` functions in `stage2_storyboard.py`.
-9. Update docs: `CURRENT_STATE.md`, `README.md`, `HANDOFF.md` with new features, env vars (`GEMINI_API_KEY`, `GROQ_MOOD_MODEL`, `CLIP_LENGTH`, `DENSITY`, `INTERPOLATION`, `USE_COMFYUI`, `GENERATION_MODE`), new endpoints, resume flow, density table, and FFmpeg requirement.
-10. Optional cleanups: inline `__import__("interpolation")` and `__import__("time")` in `main.py` can be normal imports.
+1. Open the frontend in a browser and test: clip length switch (including slicer window), all 4 density
+   buttons, interpolation toggle, upload/generate flow, thumbnail strip, ETA, interrupted/resume panel,
+   jobs list open/resume.
+2. Run one real job with ComfyUI + Gemini + Groq keys.
+3. Check memory use for a full 30 s maximal-density job. If needed, write each frame's clip to a segment file
+   and concatenate, instead of holding all clips in memory.
+4. Optional: remove the unused old `_enforce_frame_distribution` / `_rebalance_frame_timestamps` functions
+   in `stage2_storyboard.py`.
+5. Deferred features by decision: loop mode, better audio analysis (Demucs + All-In-One).

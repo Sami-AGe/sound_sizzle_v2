@@ -1,8 +1,8 @@
 # AudioStory
 
-> Transform 30-second audio clips into beat-synced AI-generated video stories.
+> Transform short audio clips (30 seconds max) into beat-synced AI-generated video stories.
 
-AudioStory takes a short audio clip, analyzes its emotional and rhythmic structure, generates an AI-written storyboard, produces stylized images with consistent characters, and syncs visual effects to the audio's beats and drops.
+AudioStory takes a short audio clip, analyzes its emotional and rhythmic structure, generates an AI-written storyboard, produces stylized images with consistent characters, and syncs visual effects to the audio's beats and drops. The user chooses the clip length (10, 20 or 30 seconds), the frame density and whether FFmpeg interpolation fills the gaps between generated images.
 
 ## Quick Start
 
@@ -13,30 +13,34 @@ source .venv/bin/activate
 # 2. Configure API keys
 cp .env.example .env  # then edit .env with your keys
 
-# 3. Start the backend API (ComfyUI must be running on http://localhost:8188 with --listen)
-cd backend && FRAME_DELAY=8.0 /Users/syedsunny/sound_sizzle_fyp/.venv/bin/python3 -m uvicorn main:app --reload --port 8001
+# 3. Start the backend API (ComfyUI must be running on COMFYUI_HOST with --listen)
+cd backend && FRAME_DELAY=8.0 ../.venv/bin/python3 -m uvicorn main:app --reload --port 8001
 
 # 4. Open the frontend
 # Visit http://localhost:8001/app/ for the UI
 # Or use the API directly at http://localhost:8001/docs
 ```
 
+FFmpeg is needed for frame interpolation. `ffmpeg` on PATH is used first; if there is none, the bundled `imageio-ffmpeg` binary that ships with MoviePy is used. Without FFmpeg the video is still built (images are held, not interpolated).
+
 ---
 
 ## How It Works
 
 ```
-Audio Clip (≤30s)
+Audio Clip (10 / 20 / 30 s)
     ↓ Stage 1: Audio Analysis (librosa + Whisper)
-    Tempo, beats, onsets, RMS energy, spectral centroid, mood, transcription, unique moments
+    Tempo, beats, onsets, RMS energy, spectral centroid, mood, transcription, downbeats, unique moments
     ↓ Stage 2: Storyboard Generation (Gemini 3.5-flash-lite, dual-call)
-    Call 1: Locked character anchor (hair, eyes, clothing, body, distinguishing, short_anchor_text)
-    Call 2: Full scene/frame plan (6–8 scenes, 3–5 frames each, keyframe + continuations)
-    ↓ Stage 3: Image Generation (ComfyUI local — primary)
-    Fast mode:   ALL frames → text-to-image (SD3-Medium, seed-locked per scene)
-    Quality mode: Reference image + img2img (FLUX.1-Kontext, pixel inheritance)
-    ↓ Stage 4: Video Assembly (OpenCV + MoviePy v2)
-    6 beat-synced effects + mood color grade + storyboard-driven scene transitions
+    Director (code) decides scene/frame timestamps, ids, types and hold durations for the chosen
+    clip length and density. Call 1: locked character anchor. Call 2: only what each frame shows.
+    ↓ Stage 3: Image Generation (ComfyUI local — primary, checkpointed / resumable)
+    Fast mode:   ALL frames → text-to-image (checkpoint, seed-locked per scene)
+    Quality mode: Reference image + img2img chain (pixel inheritance, strength 0.50–0.88)
+    Every finished frame is saved to temp/<job_id>/generation_progress.json. No grey placeholders.
+    ↓ Stage 4: Video Assembly (OpenCV + FFmpeg + MoviePy v2)
+    FFmpeg minterpolate inside each scene only (never across scene cuts),
+    6 beat-synced effects + mood color grade + animated storyboard transitions
     → 1080×1080 MP4 video output
 ```
 
@@ -49,7 +53,7 @@ Audio Clip (≤30s)
 | 1 | Audio Analysis | librosa + Whisper (Groq API) |
 | 2 | Storyboard | **Gemini 3.5-flash-lite** (native JSON mode, 1500 req/day free tier) |
 | 3 | Image Generation | **ComfyUI** (local, `--listen 0.0.0.0:8188`) — SD3-Medium (txt2img) + FLUX.1-Kontext (img2img) |
-| 4 | Video Assembly | OpenCV (effects) + MoviePy v2 (composition) |
+| 4 | Video Assembly | OpenCV (effects) + FFmpeg (interpolation) + MoviePy v2 (composition) |
 | Backend API | FastAPI | Python 3.9+ |
 | Frontend | HTML/CSS/JS | Vanilla JS (no framework), served at `/app/` |
 
@@ -108,7 +112,7 @@ Defined in `backend/models/comfyui_registry.py`. Each entry maps to a `.safetens
 | Model Key | Display Name | Filename | Optimal Steps | Guidance | Denoise (KF) | Denoise (Cont) | Sampler | Scheduler | Notes |
 |-----------|-------------|----------|---------------|----------|--------------|----------------|---------|-----------|-------|
 | `meinamix` | MeinaMix V12 | `meinamix_v12Final.safetensors` | 20 | 7.0 | 0.55 | 0.70 | euler | normal | Anime/manga, excellent character consistency (SD 1.5) |
-| `sd15` | Stable Diffusion 1.5 | `v1-5-pruned-emaonly-fp16.safetensors` | 20 | 7.5 | 0.70 | 0.45 | euler | normal | Base SD 1.5, use with LoRAs |
+| `sd15` | Stable Diffusion 1.5 | `v1-5-pruned-emaonly-fp16.safetensors` | 20 | 7.5 | 0.70 | 0.55 | euler | normal | Base SD 1.5, use with LoRAs |
 
 Frontend auto-fills these parameters when a model is selected.
 
@@ -119,28 +123,32 @@ Frontend auto-fills these parameters when a model is selected.
 ```
 sound_sizzle_fyp/
 ├── backend/
-│   ├── main.py                      # FastAPI entry point (/generate, /stream, /models, /styles, /health, /config)
-│   ├── pipeline.py                  # Orchestrates Stages 1–4
+│   ├── main.py                      # FastAPI entry point (/generate, /jobs, /stream, /models, /styles, /health, /config)
+│   ├── pipeline.py                  # Orchestrates Stages 1–4 + resume_pipeline(job_id)
+│   ├── director.py                  # Timeline owner: build_frame_plan() → scene/frame ids, timestamps, holds; density limits
+│   ├── interpolation.py             # FFmpeg minterpolate between two images (inside one scene only), bundled-ffmpeg fallback
 │   ├── comfyui_client.py            # ComfyUI HTTP client + workflow builder (text_to_image, image_to_image)
-│   ├── job_manager.py               # Thread-safe job registry + log_progress, real-time progress polling
+│   ├── job_manager.py               # Thread-safe job registry, persisted to temp/<job_id>/job.json; resume/orphan handling
+│   ├── recover_job.py               # CLI wrapper: resume a job from temp/ (calls pipeline.resume_pipeline)
 │   ├── models/
 │   │   ├── schemas.py               # Pydantic data contracts (AudioAnalysisResult, Storyboard, GeneratedFrame, etc.)
 │   │   ├── lora_registry.py         # Style + mood definitions, LoRA metadata, Stage 2/4 direction
 │   │   └── comfyui_registry.py      # Checkpoint registry with optimal generation parameters
 │   ├── stages/
-│   │   ├── stage1_audio.py          # librosa analysis + Whisper transcription + unique moment detection
-│   │   ├── stage2_storyboard.py     # Gemini dual-call: character anchor + full storyboard (mode-aware)
-│   │   ├── stage3_images.py         # Fast/Quality image generation via ComfyUI
-│   │   ├── stage4_video.py          # Beat-synced effects + mood grade + scene transitions
+│   │   ├── stage1_audio.py          # librosa analysis + Whisper transcription + mood (Groq + feature fallback) + downbeats
+│   │   ├── stage2_storyboard.py     # Gemini dual-call storyboard; maps LLM content onto the director frame plan
+│   │   ├── stage3_images.py         # Fast/Quality image generation via ComfyUI, per-frame checkpoint, resume, no placeholders
+│   │   ├── stage4_video.py          # Interpolation inside scenes + beat-synced effects + transitions + mood grade
 │   │   └── beat_utils.py            # Beat-aligned frame durations (do not modify)
 │   └── utils/
-│       ├── prompt_builder.py        # Mode-aware storyboard prompts (Fast/Quality schemas, frame instructions)
+│       ├── prompt_builder.py        # Mode-aware storyboard prompts (Fast/Quality schemas, director frame plan)
 │       └── audio_utils.py           # Energy/brightness/onset interpolation helpers
 ├── frontend/
-│   └── index.html                   # Full UI: upload, style picker, param panel, SSE progress, video player
+│   └── index.html                   # Full UI: upload, clip length, density, interpolation, style, params, progress, resume, jobs list
 ├── .env                             # API keys + runtime config (see below)
 ├── requirements.txt
 ├── CURRENT_STATE.md                 # Living task/bug tracker (read first)
+├── HANDOFF_IMPLEMENTATION.md        # Detailed v39 change handoff
 └── README.md
 ```
 
@@ -152,25 +160,31 @@ sound_sizzle_fyp/
 |--------|------|-------------|
 | `GET` | `/` | Service info |
 | `GET` | `/health` | Health check (ComfyUI connectivity, active jobs, registered models) |
-| `GET` | `/config` | Current backend config for frontend (mode, model, provider, defaults) |
+| `GET` | `/config` | Current backend config for frontend (mode, model, clip/density/interpolation options, `ffmpeg_available`) |
 | `GET` | `/styles` | List available visual styles with metadata |
 | `GET` | `/models` | List available ComfyUI checkpoints with optimal params |
-| `POST` | `/generate` | Run full pipeline (multipart: audio, style, mode, max_frames, gen_params) |
-| `GET` | `/stream?job_id=...` | Stream completed video for inline playback |
+| `POST` | `/generate` | Run full pipeline (multipart: audio, style, mode, clip_length, density, interpolation, gen_params) |
+| `GET` | `/stream/{job_id}` | Stream completed video for inline playback |
 | `GET` | `/download/{job_id}` | Download generated video |
-| `GET` | `/jobs/{job_id}` | Get job details, artifacts, logs, JSON files |
+| `GET` | `/jobs` | List persisted jobs, newest first (summaries for the jobs list) |
+| `GET` | `/jobs/{job_id}` | Get job details, artifacts, logs, JSON files (`?lite=1` omits heavy JSON) |
+| `GET` | `/jobs/{job_id}/frames/{n}` | Frame image `frame_{n:03d}.png` for the progress thumbnails |
+| `POST` | `/jobs/{job_id}/resume` | Resume an interrupted job from its last finished frame |
 | `POST` | `/jobs/{job_id}/cancel` | Request cancellation of running job |
-| `POST` | `/test/stage1` | Run only audio analysis (debug) |
-| `POST` | `/test/stage2` | Run audio + storyboard generation (debug) |
+| `POST` | `/test/stage1` | Run only audio analysis (debug; accepts `clip_length`) |
+| `POST` | `/test/stage2` | Run audio + storyboard generation (debug; accepts `clip_length`, `density`, `mode`) |
 
 ### Generate Request (multipart/form-data)
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `audio` | file | Yes | Audio file (≤30s, mp3/wav/m4a/ogg) |
+| `audio` | file | Yes | Audio file (mp3/wav/m4a/ogg, clip window 10/20/30 s) |
 | `style` | string | Yes | Style key: `none`, `mha`, `ghibli`, `cyberpunk_anime` |
-| `mode` | string | No | `fast` or `quality` (default: `fast` or `GENERATION_MODE` env) |
-| `max_frames` | int | No | Target frame count (default: 30, env `MAX_FRAMES`) |
+| `mode` | string | No | `fast` or `quality` (default: `GENERATION_MODE` env, default `quality`) |
+| `clip_length` | int | No | `10`, `20` or `30` seconds (default: `CLIP_LENGTH` env) |
+| `density` | string | No | `light` (0.5 img/s), `standard` (1), `dense` (2), `max` (5) (default: `DENSITY` env) |
+| `interpolation` | bool | No | `true` = FFmpeg `minterpolate` fills gaps inside each scene (default: `INTERPOLATION` env) |
+| `max_frames` | int | No | Legacy target; the director plan (clip length × density) now decides the frame count |
 | `steps` | int | No | Inference steps override |
 | `guidance` | float | No | Guidance scale override |
 | `width` | int | No | Image width override |
@@ -190,8 +204,11 @@ sound_sizzle_fyp/
   "status": "processing",
   "message": "Generation started. Poll /jobs/{job_id} for progress.",
   "style": "cyberpunk_anime",
-  "mode": "fast",
-  "max_frames": 30
+  "mode": "quality",
+  "max_frames": null,
+  "clip_length": 20,
+  "density": "standard",
+  "interpolation": true
 }
 ```
 
@@ -203,7 +220,10 @@ sound_sizzle_fyp/
   "status": "running",
   "current_stage": 3,
   "stage_progress_msg": "Generating images",
-  "logs": [{"timestamp": "14:32:15", "message": "[Stage 3] Frame 5/30 saved ✓", "type": "success"}],
+  "resumable": false,
+  "params": {"style_key": "cyberpunk_anime", "clip_length": 20, "density": "standard", "interpolation": true},
+  "progress": {"completed_frames": 5, "total_frames": 20, "avg_seconds_per_frame": 42.1, "eta_seconds": 631.5},
+  "logs": [{"timestamp": "14:32:15", "message": "[Stage 3] Frame 5/20 saved ✓", "type": "success"}],
   "audio_data": {...},
   "storyboard": {...},
   "frameset": {...},
@@ -212,6 +232,9 @@ sound_sizzle_fyp/
 }
 ```
 
+A job that fails on a frame or stops when the server restarts has status `interrupted` and `resumable: true`.
+Call `POST /jobs/{job_id}/resume` to continue from the last finished frame. No placeholder images are written.
+
 ---
 
 ## Environment Variables
@@ -219,13 +242,14 @@ sound_sizzle_fyp/
 ```env
 # ── Required API Keys ──────────────────────────────────────────────────────
 GEMINI_API_KEY=your_gemini_api_key          # From https://aistudio.google.com/apikey (Stage 2)
-GROQ_API_KEY=your_groq_api_key              # From https://console.groq.com (Stage 1 Whisper only)
+GROQ_API_KEY=your_groq_api_key              # From https://console.groq.com (Stage 1 mood; optional, feature fallback)
+GROQ_MOOD_MODEL=openai/gpt-oss-20b          # Groq model for mood classification
 HF_TOKEN=your_huggingface_token             # Fallback if USE_COMFYUI=false
 FAL_KEY=your_fal_key                        # Unused, reserved for future
 
 # ── ComfyUI Connection ─────────────────────────────────────────────────────
 COMFYUI_HOST=http://192.168.1.10:8188        # Windows PC on LAN with --listen 0.0.0.0
-USE_COMFYUI=false                           # true = ComfyUI (primary), false = HF Inference API
+USE_COMFYUI=true                            # true = ComfyUI (primary), false = HF Inference API
 COMFYUI_MODEL=meinamix_v12Final.safetensors # Default checkpoint filename
 
 # ── HuggingFace Models (fallback when USE_COMFYUI=false) ───────────────────
@@ -234,12 +258,15 @@ TEXT_TO_IMAGE_MODEL=stabilityai/stable-diffusion-3-medium
 IMAGE_TO_IMAGE_MODEL=black-forest-labs/FLUX.1-Kontext-dev
 
 # ── Generation Defaults ────────────────────────────────────────────────────
-MAX_FRAMES=30                               # Target total frames (6–8 scenes × 3–5 frames)
-GENERATION_MODE=fast                        # fast | quality
+CLIP_LENGTH=30                              # 10 | 20 | 30 seconds
+DENSITY=standard                            # light (0.5 img/s) | standard (1) | dense (2) | max (5)
+INTERPOLATION=true                          # true = FFmpeg minterpolate inside each scene
+GENERATION_MODE=quality                     # fast | quality
 FRAME_DELAY=8.0                             # Seconds between frames (GPU thermal management)
 WHISPER_MODEL_SIZE=base                     # tiny | base | small | medium
-OUTPUT_DIR=./temp                           # Job output directory
+OUTPUT_DIR=./temp                           # Job output + saved job state (job.json)
 MAX_AUDIO_DURATION=30                       # Hard limit on input audio
+MAX_FRAMES=30                               # Legacy value; director plan decides the real count
 
 # ── Base Model (legacy/unused) ─────────────────────────────────────────────
 BASE_MODEL=stabilityai/stable-diffusion-2-1
@@ -248,6 +275,35 @@ BASE_MODEL=stabilityai/stable-diffusion-2-1
 ---
 
 ## Key Features
+
+### Director Timeline, Clip Length and Density (v39)
+- **Clip length**: 10 / 20 / 30 seconds (`clip_length` in the UI and API, `CLIP_LENGTH` env).
+- **Director (`backend/director.py`)**: code builds the frame plan from the audio analysis (drops, downbeats,
+  energy changes). The LLM writes only what each frame shows. The plan fixes scene ids, frame ids, timestamps,
+  types (`KEYFRAME` / `CONTINUATION`), scene bounds and hold durations. Stage 2 copies the LLM content onto
+  these slots, clamps continuation strength to 0.50–0.88 and validates the storyboard.
+- **Density budget** (`density` / `DENSITY` env):
+
+| Density | Images per second | 10 s | 20 s | 30 s |
+|---------|-------------------|------|------|------|
+| `light` | 0.5 | 5 | 10 | 15 |
+| `standard` | 1 | 10 | 20 | 30 |
+| `dense` | 2 | 20 | 40 | 60 |
+| `max` | 5 | 50 | 100 | 150 |
+
+- **FFmpeg interpolation** (`interpolation` / `INTERPOLATION` env): `minterpolate` fills the frames between
+  two generated images **inside one scene only**. It never interpolates across a scene cut. If FFmpeg is
+  missing or fails, Stage 4 holds the image instead (no crash).
+
+### Resumable Jobs and Long-Job Protection (v39)
+- Job state is saved to `temp/<job_id>/job.json` after each change (atomic replace).
+- Stage 3 saves each finished frame to `temp/<job_id>/generation_progress.json`.
+- A failed frame, ComfyUI drop or server restart marks the job `interrupted` with `resumable: true`.
+  No grey placeholder images are saved. Resume continues from the last finished frame; in Quality mode the
+  img2img chain continues from that frame.
+- Resume from the UI (Resume button in the interrupted panel or the jobs list) or `POST /jobs/{id}/resume`,
+  or from the CLI: `cd backend && python3 recover_job.py <job_id>`.
+- Jobs left as `running`/`pending` when the server starts again are marked `interrupted` and resumable.
 
 ### Character Consistency (Task A, C, F, G)
 - **Locked anchor (Call 1)**: Single Gemini call generates hair, eyes, clothing, body, distinguishing traits
@@ -315,11 +371,14 @@ Stage 3 copies `scene.transition_from_previous` onto keyframe `GeneratedFrame` o
 python -m backend.pipeline /path/to/audio.mp3 cyberpunk_anime
 
 # With overrides
-MAX_FRAMES=30 GENERATION_MODE=quality python -m backend.pipeline audio.mp3 mha
+CLIP_LENGTH=20 DENSITY=dense INTERPOLATION=true GENERATION_MODE=quality python -m backend.pipeline audio.mp3 mha
+
+# Resume an interrupted job
+cd backend && python3 recover_job.py <job_id>
 
 # Individual stages (for debugging)
 python -m backend.stages.stage1_audio audio.mp3 base
-python -m backend.stages.stage2_storyboard audio.mp3 cyberpunk_anime --mode fast --max-frames 30
+python -m backend.stages.stage2_storyboard audio.mp3 cyberpunk_anime --mode quality --clip-length 20 --density standard
 python -m backend.stages.stage3_images audio.mp3 cyberpunk_anime
 ```
 
@@ -330,11 +389,19 @@ python -m backend.stages.stage3_images audio.mp3 cyberpunk_anime
 curl -X POST "http://localhost:8001/generate" \
   -F "audio=@my_clip.mp3" \
   -F "style=cyberpunk_anime" \
-  -F "mode=fast" \
-  -F "max_frames=30"
+  -F "mode=quality" \
+  -F "clip_length=20" \
+  -F "density=standard" \
+  -F "interpolation=true"
 
 # Poll job progress
-curl "http://localhost:8001/jobs/abc12345"
+curl "http://localhost:8001/jobs/abc12345?lite=1"
+
+# Resume an interrupted job
+curl -X POST "http://localhost:8001/jobs/abc12345/resume"
+
+# List jobs
+curl "http://localhost:8001/jobs"
 
 # Download result
 curl -O "http://localhost:8001/download/abc12345"
@@ -347,16 +414,19 @@ curl "http://localhost:8001/stream/abc12345"
 
 Open `http://localhost:8001/app/` — features:
 - **Audio upload** with drag/drop, format validation, duration display
-- **Audio slicer** for clips >30s: waveform canvas with draggable 30s window, preview playback
+- **Clip length picker**: 10 / 20 / 30 seconds (sets the audio slicer window and the request)
+- **Frame density picker**: Light / Standard / Dense / Max with the approximate generated image count
+- **Frame interpolation toggle**: FFmpeg fills gaps inside each scene (default on)
+- **Audio slicer** for clips >30s: waveform canvas with draggable clip window, preview playback
 - **Style gallery** with display name, description, LoRA preview
 - **Generation mode toggle** (Fast/Quality) with badges — **Quality is default**
 - **Advanced ComfyUI panel**: model cards (auto-fill optimal params), sampler, scheduler, steps, guidance, denoise (KF/continuation), width/height, seed
 - **Smart param handling**: Only fields you edit are sent; storyboard per-frame continuation strengths take priority
-- **Max frames slider** (8–30)
-- **Real-time progress** via `/jobs/{id}?lite=1` polling: stage pills, frame counter, log console (lite omits 130KB JSON artifacts)
+- **Real-time progress** via `/jobs/{id}?lite=1` polling: stage pills, frame counter, generated frame thumbnails, live ETA from measured speed, log console (lite omits 130KB JSON artifacts)
+- **Interrupted/resume panel**: shows when a job is interrupted or resumable; Resume continues from the last finished frame
+- **Jobs list**: recent persisted jobs with status, style, clip length, density; open or resume a job
 - **Video player** with custom controls: play/pause, scrubber, volume, fullscreen
 - **Results panel**: story text, stats grid, tabs for Storyboard/Frameset/Job JSON inspectors
-- **Job lookup** for inspecting past jobs
 - **Developer console** with timestamped logs (info/success/warn/error)
 
 ---
@@ -366,6 +436,8 @@ Open `http://localhost:8001/app/` — features:
 ```bash
 # Install dependencies
 pip install -r requirements.txt
+
+# FFmpeg: install ffmpeg on PATH, or rely on MoviePy's bundled binary (imageio-ffmpeg)
 
 # Install ComfyUI client deps (if not in requirements)
 pip install websocket-client aiohttp

@@ -61,6 +61,9 @@ def apply_mood_grade(clip, mood_key: str):
         f = lum + (f - lum) * sat
         return np.clip(f * 255, 0, 255).astype(np.uint8)
 
+    # MoviePy 2 renamed fl_image to image_transform.
+    if hasattr(clip, "image_transform"):
+        return clip.image_transform(grade_frame)
     return clip.fl_image(grade_frame)
 
 

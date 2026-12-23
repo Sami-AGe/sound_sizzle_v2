@@ -6,13 +6,17 @@ Endpoints:
   GET  /models          — List available ComfyUI checkpoint models
   POST /generate        — Run the full pipeline (audio → video)
   GET  /download/{job_id} — Download a completed video
+  GET  /jobs            — List persisted jobs (newest first)
   GET  /jobs/{job_id}   — Check job status / metadata
+  GET  /jobs/{job_id}/frames/{n} — Frame image for the progress thumbnails
+  POST /jobs/{job_id}/resume — Resume an interrupted job from the last finished frame
   POST /test/stage1     — Run only Stage 1 (audio analysis) for debugging
   POST /test/stage2     — Run Stage 1 + Stage 2 (audio + storyboard) for debugging
 """
 
 import os
 import sys
+import time
 import uuid
 import json
 import shutil
@@ -47,6 +51,7 @@ from job_manager import (
     load_jobs_from_disk, list_jobs,
 )
 from director import DENSITY_IMAGES_PER_SECOND, VALID_CLIP_LENGTHS
+from interpolation import ffmpeg_available
 
 app = FastAPI(title="AudioStory API", version="1.0.0")
 
@@ -144,7 +149,7 @@ def get_config():
         "density_default": os.environ.get("DENSITY", "standard"),
         "density_options": DENSITY_IMAGES_PER_SECOND,
         "interpolation_default": os.environ.get("INTERPOLATION", "true").lower() in ("1", "true", "yes", "on"),
-        "ffmpeg_available": __import__("interpolation").ffmpeg_available(),
+        "ffmpeg_available": ffmpeg_available(),
     }
 
 
@@ -347,7 +352,7 @@ def resume_job_endpoint(job_id: str):
             resume_pipeline(job_id)
         except Exception as e:
             log_progress(job_id, f"Resume failed: {e}", "error")
-            update_job(job_id, status="failed", error=str(e), end_time=__import__("time").time())
+            update_job(job_id, status="failed", error=str(e), end_time=time.time())
 
     threading.Thread(target=run_resume_background, daemon=True).start()
     return JSONResponse({

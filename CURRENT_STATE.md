@@ -1,4 +1,5 @@
 # AUDIOSTORY — CURRENT_STATE.md
+# v39 (2026-12-23) — Director timeline, clip length 10/20/30, density budget, interpolation, resumable jobs, new UI
 # v38 (2026-12-23) — Major Quality Mode overhaul + Smart param handling + Tempo octave fix
 # v37 (2026-12-23) — Complete documentation sync with actual codebase
 # v36 (2026-11-21) — README.md complete overhaul reflecting current architecture
@@ -45,6 +46,50 @@
 | **Task J — Quality Mode overhaul (img2img inheritance chain)** | ✅ DONE | Uncommitted (this session) |
 | **Task K — Smart param submission (cfTouched tracking)** | ✅ DONE | Uncommitted (this session) |
 | **Task L — Tempo octave correction (Stage 1)** | ✅ DONE | Uncommitted (this session) |
+| **Task M — Director timeline, clip length, density, interpolation, resume, UI** | ✅ DONE | v39, commit `8e23db5` + fix commit |
+
+---
+
+## ✨ v39 (2026-12-23) — Director timeline + resumable jobs + new UI
+
+Pushed to a separate repository: `https://github.com/Sami-AGe/sound_sizzle_v2` (branch `main`).
+The old v38 code stays in `https://github.com/Sami-AGe/sound_sizzle_fyp` (main at `628f0e2`).
+Detailed change list: `HANDOFF_IMPLEMENTATION.md`.
+
+### What is new
+- **Clip length 10 / 20 / 30 s** chosen in the UI (`clip_length`), default from `CLIP_LENGTH` env.
+- **Director (`backend/director.py`)**: code decides scene/frame timestamps, ids, types, hold durations.
+  The LLM only writes what each frame shows. First frame at 0.0 s, one KEYFRAME per scene, at least 2 frames per scene.
+- **Density budget**: `light` 0.5, `standard` 1, `dense` 2, `max` 5 images per second.
+  Images per clip: 10 s = 5/10/20/50; 20 s = 10/20/40/100; 30 s = 15/30/60/150.
+- **Frame interpolation**: FFmpeg `minterpolate` between two generated frames, **inside one scene only**.
+  Uses `ffmpeg` from PATH, or MoviePy's bundled binary (`imageio-ffmpeg`) when PATH has none.
+  If FFmpeg is missing, Stage 4 holds the image (no crash).
+- **Resumable jobs**: every job state is saved to `temp/<job_id>/job.json`; frame progress is saved to
+  `temp/<job_id>/generation_progress.json`. A failed frame or server restart marks the job `interrupted`
+  with `resumable=true`. No grey placeholder images. Resume continues from the last finished frame
+  (Quality mode continues the img2img chain from that frame).
+- **New endpoints**: `GET /jobs`, `GET /jobs/{job_id}/frames/{n}`, `POST /jobs/{job_id}/resume`.
+  `/config` now returns clip/density/interpolation options and `ffmpeg_available`.
+- **Frontend**: clip length picker, density picker, interpolation toggle, frame thumbnails, live ETA,
+  interrupted/resume panel, jobs list (open/resume). Old max-frames slider removed.
+- **Stage 1**: mood model from `GROQ_MOOD_MODEL` (default `openai/gpt-oss-20b`), feature-based mood fallback,
+  `downbeat_times` (every 4th beat) added to `AudioAnalysisResult`.
+- **Stage 4**: MoviePy 2 API (`image_transform`), animated transitions over their duration, safe mood grade when
+  the mood has no grade, temp audio inside the job folder.
+
+### Deferred
+- Loop mode (not built).
+- Better audio analysis with Demucs + All-In-One (not built).
+
+### Verified in sandbox (2026-12-23)
+- `main.py` imports, all routes registered, `/config` output correct (with librosa/whisper/groq stubbed).
+- `job_manager`: persist, reload, orphan `running` → `interrupted`/resumable, `list_jobs` summaries.
+- Stage 3 with a fake ComfyUI client: fast and quality, checkpoint after every frame, failure stops with
+  `FrameGenerationError` and no placeholder, resume of an interrupted quality job only generates the missing frames.
+- Stage 4 with MoviePy 2.1 + bundled FFmpeg: rendered a 10 s 1080×1080 30 fps MP4 with audio, with and without
+  FFmpeg interpolation.
+- Not verified: real ComfyUI, Gemini, Groq, browser UI, and full 30 s rendering in one process (sandbox memory limit).
 
 ---
 

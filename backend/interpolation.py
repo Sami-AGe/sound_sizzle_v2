@@ -19,7 +19,15 @@ import numpy as np
 
 
 def ffmpeg_path():
-    return shutil.which("ffmpeg")
+    """Finds an ffmpeg binary: PATH first, then moviepy's bundled binary."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
 
 
 def ffmpeg_available() -> bool:
