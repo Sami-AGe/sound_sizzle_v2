@@ -76,13 +76,14 @@ GUIDANCE_SCALE = 7.5
 # registry supplies a value). Keyframes are img2img from the reference image.
 # Values above ~0.70 rebuild the image from noise and lose the character
 # (job c8bb91cc used 0.82 and got a new face in every scene).
-KEYFRAME_DENOISE_DEFAULT = 0.65
-CONTINUATION_DENOISE_DEFAULT = 0.60
+KEYFRAME_DENOISE_DEFAULT = 0.55
+CONTINUATION_DENOISE_DEFAULT = 0.50
 
-# Agreed continuation strength rule (Task G): 0.50-0.88. Below 0.50 is
-# invisible in video; above 0.88 loses the previous frame's identity.
-CONTINUATION_STRENGTH_MIN = 0.50
-CONTINUATION_STRENGTH_MAX = 0.88
+# Continuation strength rule: 0.40-0.75. Higher values lose the character's
+# face and clothes (the frame becomes a new drawing). Stage 4 now adds camera
+# motion, so small pixel changes still read as visible motion.
+CONTINUATION_STRENGTH_MIN = 0.40
+CONTINUATION_STRENGTH_MAX = 0.75
 
 # Inter-frame delay for GPU thermal management. Re-read fresh from env each
 # frame in both generation loops.
@@ -659,6 +660,9 @@ def generate_all_frames_quality(
                         scheduler=scheduler,
                         lora_file=lora_file,
                         lora_weight=lora_weight,
+                        # Character reference picture for IP-Adapter (optional;
+                        # the client falls back if the add-on/files are missing).
+                        ipadapter_image=reference_image_data,
                     )
 
                 elif frame_directive.type == FrameType.CONTINUATION:
@@ -703,6 +707,8 @@ def generate_all_frames_quality(
                         scheduler=scheduler,
                         lora_file=lora_file,
                         lora_weight=lora_weight,
+                        # Same character reference picture on every continuation.
+                        ipadapter_image=reference_image_data,
                     )
 
                 else:

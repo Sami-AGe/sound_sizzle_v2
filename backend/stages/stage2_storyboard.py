@@ -345,6 +345,16 @@ def generate_storyboard(
     raise RuntimeError("Unexpected exit from retry loop")
 
 
+def _limit_words(text: str, max_words: int) -> str:
+    """Trims LLM prose to a short prompt the small image model can follow."""
+    if not text:
+        return ""
+    words = " ".join(str(text).split()).split(" ")
+    if len(words) <= max_words:
+        return " ".join(words).strip()
+    return " ".join(words[:max_words]).rstrip(",;:-–— ")
+
+
 def _apply_frame_plan(storyboard, frame_plan, generation_mode, audio_data, anchor):
     """Forces the LLM-written content onto the director's timeline slots.
 
@@ -426,25 +436,31 @@ def _apply_frame_plan(storyboard, frame_plan, generation_mode, audio_data, ancho
                 if not full_prompt:
                     full_prompt = (f"{setting}, {lighting or 'soft cinema lighting'}, "
                                    f"illustration, {{{{character_anchor}}}}")
+                # Keep the keyframe prompt simple: the small image model ignores
+                # long, complex prompts and draws only the first few ideas.
+                full_prompt = _limit_words(full_prompt, 22)
                 modifier_prompt = None
                 strength = None
             else:
                 if generation_mode == "fast":
                     if not full_prompt:
                         if modifier_prompt:
-                            full_prompt = f"same scene, {modifier_prompt}, {{{{character_anchor}}}}"
+                            full_prompt = f"same scene, {modifier_prompt}"
                         else:
                             full_prompt = (f"same {setting}, same lighting, character's head is "
-                                           f"turned slightly, {{{{character_anchor}}}}")
+                                           f"turned slightly")
+                    full_prompt = _limit_words(full_prompt, 22)
                     modifier_prompt = None
                     strength = None
                 else:
                     if not modifier_prompt:
-                        modifier_prompt = "same shot, same lighting — character's head is turned slightly"
+                        modifier_prompt = "same shot, same light — head turned slightly left"
+                    else:
+                        modifier_prompt = _limit_words(modifier_prompt, 18)
                     full_prompt = None
                     if not isinstance(strength, (int, float)):
-                        strength = 0.60
-                    strength = float(min(max(strength, 0.50), 0.88))
+                        strength = 0.50
+                    strength = float(min(max(strength, 0.40), 0.75))
 
             new_frames.append(FrameDirective(
                 frame_id=slot.frame_id,

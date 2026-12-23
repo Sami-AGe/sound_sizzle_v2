@@ -29,7 +29,7 @@ OUTPUT_RESOLUTION = (1080, 1080)  # 1:1 for TikTok/Instagram
 
 # Scene transition animation length in seconds (hard_cut is instant)
 TRANSITION_SECONDS = {
-    "dissolve": 0.40,
+    "dissolve": 0.50,
     "glitch_cut": 0.30,
     "flash_cut": 0.25,
     "hard_cut": 0.0,
@@ -169,38 +169,45 @@ def build_video(
         if base_frames is None:
             base_frames = [raw_image] * num_frames
 
-        # ── Effect: push-in zoom ramps across the frame before a boundary ────
-        next_is_boundary = (next_frame is None or next_frame.scene_id != frame.scene_id)
+        beat_hit = _beat_near(audio_data.beat_times, frame.timestamp)
 
         frame_images = []
         for f_idx in range(num_frames):
             current_frame = base_frames[f_idx].copy()
+            progress = (f_idx + 1) / float(num_frames)
+
+            # Slow camera move on every frame — still images never sit frozen.
+            current_frame = apply_camera_motion(
+                current_frame, progress, energy, frame_seed=frame.frame_id,
+            )
+            effects_log.add("camera_motion")
 
             # Scene transition animated over its sub-frames
             if (transition_frames > 0 and previous_scene_last_frame is not None
                     and f_idx < transition_frames):
-                progress = min(1.0, (f_idx + 1) / float(transition_frames))
+                t_progress = min(1.0, (f_idx + 1) / float(transition_frames))
                 current_frame = apply_scene_transition(
                     current_frame, previous_scene_last_frame, scene_transition,
-                    progress=progress,
+                    progress=t_progress,
                 )
 
-            # Progressive push-in zoom over the whole last frame of a scene
-            if next_is_boundary:
-                zoom_progress = (f_idx + 1) / float(num_frames)
-                current_frame = apply_zoom(current_frame, 1.05 + 0.07 * zoom_progress)
-                effects_log.add("push_in_zoom")
+            # Beat pulse: small zoom + brightness lift on the first sub-frames
+            if beat_hit and f_idx < 4:
+                decay = 1.0 - (f_idx / 4.0)
+                current_frame = apply_zoom(current_frame, 1.0 + 0.03 * decay)
+                current_frame = apply_brightness(current_frame, 1.0 + 0.06 * decay)
+                effects_log.add("beat_pulse")
 
-            # Beat Flash (first 3 sub-frames of any keyframe)
-            if f_idx < 3 and frame.type.value == "KEYFRAME":
-                flash_strength = min(0.7, energy * 0.9)
+            # Short flash on a high-energy keyframe
+            if f_idx < 2 and frame.type.value == "KEYFRAME" and energy > 0.45:
+                flash_strength = min(0.35, energy * 0.45)
                 current_frame = apply_flash(current_frame, flash_strength)
                 effects_log.add("beat_flash")
 
-            # Glitch (onset frames only)
-            if is_onset and f_idx < 5:
-                current_frame = apply_glitch(current_frame, intensity=energy * 0.6)
-                effects_log.add("glitch")
+            # Thin red/blue split on an onset — a clean beat accent
+            if is_onset and f_idx < 2 and energy > 0.35:
+                current_frame = apply_chroma_split(current_frame, energy * 0.35)
+                effects_log.add("chroma_split")
 
             # Colour grading driven by spectral centroid
             current_frame = apply_color_grade(current_frame, energy, brightness)
@@ -211,11 +218,11 @@ def build_video(
                 current_frame = apply_vignette(current_frame, strength=0.6 - energy)
                 effects_log.add("vignette")
 
-            # Zoom punch at very high energy onsets
-            if is_onset and energy > 0.8 and f_idx < 8:
-                zoom_factor = 1.0 + (0.06 * (1.0 - f_idx / 8.0))
-                current_frame = apply_zoom(current_frame, zoom_factor)
-                effects_log.add("zoom_punch")
+            # Subtle film grain — hides upscale softness and adds texture
+            current_frame = apply_film_grain(
+                current_frame, amount=4.0, seed=frame.frame_id * 131 + f_idx,
+            )
+            effects_log.add("film_grain")
 
             frame_images.append(cv2.cvtColor(current_frame, cv2.COLOR_BGR2RGB))
 
@@ -295,7 +302,7 @@ def apply_scene_transition(current_frame, prev_frame, transition_type: str,
         return current_frame.copy()
 
     if transition_type == "dissolve":
-        alpha = progress
+        alpha = progress * progress * (3.0 - 2.0 * progress)  # smooth ease
         return cv2.addWeighted(prev_frame, 1.0 - alpha, current_frame, alpha, 0)
 
     if transition_type == "glitch_cut":
@@ -313,18 +320,69 @@ def apply_scene_transition(current_frame, prev_frame, transition_type: str,
     return current_frame.copy()
 
 
-def apply_ken_burns(image, t, duration, energy):
-    """Slow continuous zoom that makes still images feel alive."""
-    zoom_speed = 0.04 + (energy * 0.06)
-    progress = t / max(duration, 0.001)
-    zoom = 1.0 + (zoom_speed * progress)
+def apply_camera_motion(image, progress, energy, frame_seed=1):
+    """Slow eased zoom + small pan for every frame, so stills feel alive.
+
+    progress: 0.0 at the start of the frame, 1.0 at the end.
+    The pan direction alternates between frames so there is no jump at the
+    frame boundary.
+    """
+    p = float(np.clip(progress, 0.0, 1.0))
+    eased = p * p * (3.0 - 2.0 * p)
+    e = float(np.clip(energy or 0.0, 0.0, 1.0))
+    zoom = 1.0 + (0.04 + 0.04 * e) * eased
     h, w = image.shape[:2]
-    new_w = int(w * zoom)
-    new_h = int(h * zoom)
-    resized = cv2.resize(image, (new_w, new_h))
-    x_off = (new_w - w) // 2
-    y_off = (new_h - h) // 2
-    return resized[y_off:y_off + h, x_off:x_off + w]
+    new_w = max(w, int(round(w * zoom)))
+    new_h = max(h, int(round(h * zoom)))
+    if new_w == w and new_h == h:
+        return image.copy()
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    max_dx = (new_w - w) // 2
+    max_dy = (new_h - h) // 2
+    direction = 1.0 if (int(frame_seed) % 2 == 0) else -1.0
+    dx = int(round(max_dx * (0.2 + 0.6 * eased) * direction))
+    dy = int(round(max_dy * 0.3 * direction))
+    x0 = (new_w - w) // 2 + dx
+    y0 = (new_h - h) // 2 + dy
+    x0 = max(0, min(new_w - w, x0))
+    y0 = max(0, min(new_h - h, y0))
+    return resized[y0:y0 + h, x0:x0 + w]
+
+
+def _beat_near(times, t, window: float = 0.12) -> bool:
+    """True when a beat lands on or just after timestamp t."""
+    if not times:
+        return False
+    return any(abs(float(b) - t) <= window for b in times)
+
+
+def apply_brightness(image, factor):
+    """Multiplies pixel values by factor and clips to 0-255."""
+    if abs(factor - 1.0) < 1e-3:
+        return image
+    out = image.astype(np.float32) * factor
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def apply_chroma_split(image, strength):
+    """Small red/blue channel offset for a clean beat accent."""
+    shift = max(1, int(round(strength * 12)))
+    if shift >= image.shape[1]:
+        return image
+    img = image.copy()
+    img[:, shift:, 2] = image[:, :-shift, 2]
+    img[:, :-shift, 0] = image[:, shift:, 0]
+    return img
+
+
+def apply_film_grain(image, amount=4.0, seed=0):
+    """Adds light luminance grain (same seed gives the same grain)."""
+    if amount <= 0:
+        return image
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0.0, amount, image.shape[:2]).astype(np.int16)
+    out = image.astype(np.int16) + noise[:, :, None]
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def apply_flash(image, strength):
@@ -341,11 +399,11 @@ def apply_glitch(image, intensity):
         img[:, shift:, 2] = image[:, :-shift, 2]    # red channel right
         img[:, :-shift, 0] = image[:, shift:, 0]    # blue channel left
 
-    num_slices = int(intensity * 8) + 2
+    num_slices = int(intensity * 5) + 1
     for _ in range(num_slices):
         y = np.random.randint(0, max(1, img.shape[0] - 20))
-        slice_h = np.random.randint(2, min(18, img.shape[0] - y))
-        slice_shift = np.random.randint(-35, 35)
+        slice_h = np.random.randint(2, min(14, img.shape[0] - y))
+        slice_shift = np.random.randint(-24, 24)
         img[y:y + slice_h] = np.roll(img[y:y + slice_h], slice_shift, axis=1)
     return img
 
@@ -362,7 +420,7 @@ def apply_color_grade(image, energy, brightness):
 
     if energy > 0.6:
         hsv = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2HSV).astype(np.float32)
-        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * (1.0 + energy * 0.4), 0, 255)
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * (1.0 + energy * 0.25), 0, 255)
         img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
 
     return np.clip(img, 0, 255).astype(np.uint8)

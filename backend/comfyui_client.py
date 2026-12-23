@@ -30,6 +30,15 @@ COMFYUI_MODEL = os.environ.get("COMFYUI_MODEL", "meinamix_v12Final.safetensors")
 COMFYUI_TIMEOUT = int(os.environ.get("COMFYUI_TIMEOUT", "600"))  # 600s default for CPU/RX580
 COMFYUI_MAX_RETRIES = int(os.environ.get("COMFYUI_MAX_RETRIES", "3"))
 
+# IP-Adapter (optional, Quality mode). Needs the ComfyUI_IPAdapter_plus add-on
+# and 2 files: the IP-Adapter model in ComfyUI/models/ipadapter and the CLIP
+# vision model in ComfyUI/models/clip_vision. If ComfyUI rejects the workflow,
+# the client disables IP-Adapter for the run and frames use the old method.
+IPADAPTER_ENABLED = os.environ.get("IPADAPTER_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+IPADAPTER_MODEL = os.environ.get("IPADAPTER_MODEL", "ip-adapter-plus_sd15.safetensors")
+CLIP_VISION_MODEL = os.environ.get("CLIP_VISION_MODEL", "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors")
+IPADAPTER_WEIGHT = float(os.environ.get("IPADAPTER_WEIGHT", "0.8"))
+
 
 class ComfyUIClient:
     """Minimal REST client for ComfyUI's built-in HTTP server.
@@ -43,6 +52,7 @@ class ComfyUIClient:
         self.host = host or COMFYUI_HOST
         self.model_name = model_name or COMFYUI_MODEL
         self.session = requests.Session()
+        self.ipadapter_ok = True  # set False if ComfyUI rejects IP-Adapter once
         # Verify API is reachable
         self._check_health()
 
@@ -197,6 +207,11 @@ class ComfyUIClient:
             ckpt_name = model
         else:
             ckpt_name = kwargs.get("ckpt_name", self.model_name)
+        # IP-Adapter (optional): copies the character look from a reference
+        # picture into the frame. If ComfyUI rejects the workflow (add-on or
+        # files missing), disable it for this run and retry without it.
+        ipa_image = kwargs.get("ipadapter_image")
+        use_ipa = bool(ipa_image is not None and self.ipadapter_ok and IPADAPTER_ENABLED)
         last_error = None
         for attempt in range(1, COMFYUI_MAX_RETRIES + 1):
             try:
@@ -204,24 +219,47 @@ class ComfyUIClient:
                 timestamp = int(time.time())
                 fname = f"audiostory_img2img_{timestamp}_{attempt}.png"
                 self.upload_image(image, fname)
+                attempt_seed = _resolve_seed(seed)
+                ipa_file = None
+                if use_ipa:
+                    ipa_file = f"audiostory_ipadapter_{timestamp}_{attempt}.png"
+                    self.upload_image(ipa_image, ipa_file)
 
-                workflow = build_img2img_workflow(
-                    ckpt_name=ckpt_name,
-                    positive_prompt=prompt,
-                    negative_prompt=negative_prompt or "",
-                    init_image_filename=fname,
-                    denoise=strength,  # img2img strength maps directly to KSampler.denoise
-                    width=width, height=height,
-                    steps=num_inference_steps,
-                    cfg=guidance_scale,
-                    seed=_resolve_seed(seed),
-                    sampler_name=kwargs.get("sampler_name", "euler"),
-                    scheduler=kwargs.get("scheduler", "normal"),
-                    lora_file=kwargs.get("lora_file"),
-                    lora_weight=kwargs.get("lora_weight", 0.75),
-                    filename_prefix=f"audiostory_img2img_{timestamp}_{attempt}"
-                )
-                prompt_id = self.submit_prompt(workflow)
+                def _make_workflow(with_ipa):
+                    return build_img2img_workflow(
+                        ckpt_name=ckpt_name,
+                        positive_prompt=prompt,
+                        negative_prompt=negative_prompt or "",
+                        init_image_filename=fname,
+                        denoise=strength,  # img2img strength maps directly to KSampler.denoise
+                        width=width, height=height,
+                        steps=num_inference_steps,
+                        cfg=guidance_scale,
+                        seed=attempt_seed,
+                        sampler_name=kwargs.get("sampler_name", "euler"),
+                        scheduler=kwargs.get("scheduler", "normal"),
+                        lora_file=kwargs.get("lora_file"),
+                        lora_weight=kwargs.get("lora_weight", 0.75),
+                        filename_prefix=f"audiostory_img2img_{timestamp}_{attempt}",
+                        ipadapter_image_filename=ipa_file if with_ipa else None,
+                        ipadapter_model=kwargs.get("ipadapter_model", IPADAPTER_MODEL),
+                        clip_vision_model=kwargs.get("clip_vision_model", CLIP_VISION_MODEL),
+                        ipadapter_weight=kwargs.get("ipadapter_weight", IPADAPTER_WEIGHT),
+                    )
+
+                try:
+                    prompt_id = self.submit_prompt(_make_workflow(use_ipa))
+                except requests.RequestException as e:
+                    if not use_ipa:
+                        raise
+                    resp = getattr(e, "response", None)
+                    detail = f" — {resp.text[:500]}" if resp is not None else ""
+                    print(f"[ComfyUI] IP-Adapter rejected by ComfyUI: {e}{detail}")
+                    print("[ComfyUI] WARNING: IP-Adapter disabled for this run. "
+                          "Frames use the old method. Check the add-on, the files and their names.")
+                    self.ipadapter_ok = False
+                    use_ipa = False
+                    prompt_id = self.submit_prompt(_make_workflow(False))
                 history = self.wait_for_result(prompt_id)
                 # Extract the first output image from SaveImage node (node "8")
                 # ComfyUI 0.3.48 returns images as list of dicts: [{"filename":..., "subfolder":..., "type":...}]
@@ -313,11 +351,19 @@ def build_img2img_workflow(ckpt_name, positive_prompt, negative_prompt,
                            init_image_filename, denoise, width, height,
                            steps, cfg, seed, filename_prefix,
                            sampler_name="euler", scheduler="normal",
-                           lora_file=None, lora_weight=0.75) -> dict:
+                           lora_file=None, lora_weight=0.75,
+                           ipadapter_image_filename=None,
+                           ipadapter_model=None,
+                           clip_vision_model=None,
+                           ipadapter_weight=0.8) -> dict:
     """Builds a ComfyUI image-to-image workflow dict.
 
     When lora_file is provided, a LoraLoader node is inserted between the
     checkpoint loader and the KSampler so the LoRA is applied at inference.
+
+    When ipadapter_image_filename, ipadapter_model and clip_vision_model are
+    all given, IP-Adapter nodes are added and the IP-Adapter model output goes
+    into the KSampler. This needs the ComfyUI_IPAdapter_plus add-on.
     """
     workflow = {
         "1": {"class_type": "CheckpointLoaderSimple",
@@ -346,6 +392,36 @@ def build_img2img_workflow(ckpt_name, positive_prompt, negative_prompt,
         model_source = ["lora_loader", 0]
     else:
         model_source = ["1", 0]
+
+    if ipadapter_image_filename and ipadapter_model and clip_vision_model:
+        workflow["ipa_model"] = {
+            "class_type": "IPAdapterModelLoader",
+            "inputs": {"ipadapter_file": ipadapter_model},
+        }
+        workflow["ipa_clip"] = {
+            "class_type": "CLIPVisionLoader",
+            "inputs": {"clip_name": clip_vision_model},
+        }
+        workflow["ipa_image"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": ipadapter_image_filename},
+        }
+        workflow["ipa_apply"] = {
+            "class_type": "IPAdapterAdvanced",
+            "inputs": {
+                "model": model_source,
+                "ipadapter": ["ipa_model", 0],
+                "image": ["ipa_image", 0],
+                "clip_vision": ["ipa_clip", 0],
+                "weight": ipadapter_weight,
+                "weight_type": "linear",
+                "combine_embeds": "concat",
+                "start_at": 0.0,
+                "end_at": 1.0,
+                "embeds_scaling": "V only",
+            },
+        }
+        model_source = ["ipa_apply", 0]
 
     workflow["6"] = {"class_type": "KSampler",
                      "inputs": {"model": model_source, "seed": seed, "steps": steps,

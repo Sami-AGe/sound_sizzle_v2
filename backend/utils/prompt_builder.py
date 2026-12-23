@@ -19,38 +19,36 @@ from typing import Optional
 FAST_MODE_FRAME_INSTRUCTIONS = """
 GENERATION MODE: FAST (text2img only)
 
-Since there is no img2img, YOU are responsible for visual consistency.
-The image model cannot see previous frames. YOU must describe them in text.
+The image model is small (SD 1.5). It can draw ONE character, ONE place and
+ONE simple pose per image. Keep every prompt short and concrete.
 
-VISUAL LANGUAGE CHEAT SHEET — use ONLY these concrete terms:
-- Camera angle: "low angle" (up at subject from below), "high angle" (down at subject from above), "eye level"
-- Shot distance: "wide shot" (full body + environment), "medium shot" (waist up), "close-up" (face fills frame), "extreme close-up"
-- Character orientation: "facing camera", "profile left", "three-quarter view", "over-the-shoulder"
-- Lighting: "single key light from upper left", "soft diffused light", "harsh rim light from behind"
-- Movement: "character turning left", "raising arm", "stepping forward", "blinking", "nodding head", "hand to heart"
+SIMPLE PROMPT RULES — CRITICAL:
+- Every full_prompt: 8-20 words maximum. One simple idea per image.
+- One character only. No crowds, no second character, no background people.
+- One location per scene. Do not change place, time of day or outfit inside a scene.
+- Use only concrete visual words: place, pose, light, style. No story words,
+  no metaphors, no emotions like "freedom" or "despair".
+- Do NOT write hair, eyes or clothing description — the character anchor is
+  injected by the system. You may write {{character_anchor}} at the start.
+- Do NOT add text, logos, borders or frames.
+
+VISUAL TERMS — use only these:
+- Shot: "wide shot", "medium shot", "close-up"
+- Angle: "low angle", "high angle", "eye level"
+- Pose: "standing, facing camera", "walking forward", "arm raised", "looking left"
+- Light: "soft light", "warm sunset light", "neon light from the right", "harsh rim light"
 
 Rules for KEYFRAME prompts:
-- PROMPT ORDER — CRITICAL: Every full_prompt MUST follow this exact order:
-  1. ENVIRONMENT first (where is the character, what surrounds them — 10-15 words)
-  2. LIGHTING (5-7 words): time of day, light quality, direction
-  3. STYLE TOKENS (3-5 words): art style, medium, quality
-  4. {{character_anchor}} token LAST (3-5 word identity tag, NOT full physical description)
-- Example full_prompt: "misty forest clearing at dawn, soft golden mist, cool morning light from above, painterly illustration, studio ghibli style, {{character_anchor}}"
-- DO NOT begin full_prompt with hair, eyes, clothing, or character physical description
-- Set visual_state: list ALL persistent elements (camera angle, shot distance, lighting, environment, character pose) for continuations
+- full_prompt example: "{{character_anchor}}, rain-soaked neon street at night, medium shot, standing, facing camera, neon light from the right"
+- Set visual_state: the place, shot, angle and light that stay the same in this scene
 
 Rules for CONTINUATION prompts:
-- Repeat EVERY persistent element from visual_state with "same" prefix, then add what changes
-  CRITICAL: Describe the final STATIC pose, not the motion verb. The image model
-  renders a single frame — it cannot show an in-progress action. Use "is now at"
-  instead of "raises", "is positioned" instead of "turns":
-  Example: "same forest clearing, same soft golden mist, same medium shot, same character facing camera, character's left arm is now raised to chest level, {{character_anchor}}"
-- Then describe ONLY what changes — be specific, not abstract
-  Good: "character's arm is now at chest level", "character's head is turned left",
-        "character's eyes are half-closed"
-  Bad: "character raises arm", "character turns left", "character blinks",
-       "dynamic motion", "energy shift", "dramatic change"
-- End with {{character_anchor}} last
+- A continuation changes ONE small thing in the same frame. Describe the final
+  still pose, not an action in progress.
+  Good: "same street, same medium shot, head turned left, arm lowered"
+  Good: "same scene, same shot, eyes closed, small smile"
+  Bad: "character runs and jumps", "dramatic change", "energy shift"
+- Keep the same place, shot, angle and light. Only the pose changes.
 - NO modifier_prompt field — only full_prompt
 - NO strength field — not applicable
 
@@ -64,60 +62,41 @@ The locked style anchor is:
 QUALITY_MODE_FRAME_INSTRUCTIONS = """
 GENERATION MODE: QUALITY (img2img)
 
-img2img handles visual inheritance via pixels. Your job per frame is lightweight.
+The image model is small (SD 1.5). It can draw ONE character, ONE place and
+ONE simple pose per image. Keep every prompt short and concrete.
 
-VISUAL LANGUAGE CHEAT SHEET — use ONLY these concrete terms:
-- Camera angle: "low angle", "high angle", "eye level"
-- Shot distance: "wide shot", "medium shot", "close-up", "extreme close-up"
-- Character: "facing camera", "profile left", "three-quarter view", "over-the-shoulder"
-- Lighting: "single key light from upper left", "soft diffused light", "harsh rim light from behind"
-- Movement: "character turning left", "raising arm", "stepping forward", "blinking", "nodding head"
+SIMPLE PROMPT RULES — CRITICAL:
+- Every frame prompt: 8-20 words maximum. One simple idea per image.
+- One character only. No crowds, no second character, no background people.
+- One location per scene. Do not change place, time of day or outfit inside a scene.
+- Use only concrete visual words: place, pose, light, style. No story words,
+  no metaphors, no emotions like "freedom" or "despair".
+- Do NOT write hair, eyes or clothing description. The system adds the locked
+  character anchor to every prompt automatically.
 
 Rules for KEYFRAME prompts:
-- PROMPT ORDER — CRITICAL: full_prompt MUST follow this exact order:
-  1. ENVIRONMENT first (scene setting, location, atmosphere, 10-15 words)
-  2. LIGHTING (5-7 words): time of day, light quality, direction
-  3. STYLE TOKENS (3-5 words): art style, medium, quality
-  4. {character_anchor} token LAST (do not write character physical description —
-    it is injected programmatically from the locked anchor)
-- DO NOT begin full_prompt with hair, eyes, clothing, or character physical description
-- subject_pose: concrete positioning like "standing, facing camera, weight on left leg"
-- camera_angle: "low angle" or "high angle" or "eye level"
-- lighting: "soft diffused light from above" or "harsh rim light from behind"
-- The keyframe is img2img from the locked reference image — it establishes a brand-new scene while the character identity persists
-- CRITICAL — SINGLE CHARACTER ONLY: Only the main character (from {character_anchor})
-  appears in every frame. Do NOT generate additional characters, crowd members,
-  bystanders, or background figures. The LLM frequently hallucinates multiple
-  characters — explicitly ban them. If a scene calls for interaction, the
-  character interacts with the ENVIRONMENT, not other people.
-- CRITICAL — no multi-character scenes: Do not attempt to depict conversations,
-  crowds, groups, or dialogue with multiple figures. Every frame focuses on
-  the single locked character.
+- full_prompt: a short, simple description of the new scene.
+  Example: "rain-soaked neon street at night, medium shot, standing, facing camera, neon light from the right"
+- subject_pose: 2-5 words, e.g. "standing, facing camera"
+- camera_angle: "wide shot", "medium shot or close-up" (pick one)
+- lighting: 2-5 words, e.g. "soft light", "neon light from the right"
+- The keyframe is img2img from the locked reference image. The character stays
+  the same person; only the place and pose change.
 
 Rules for CONTINUATION prompts:
-- modifier_prompt: 2-15 words describing ONLY the final static end-state of the change
-  CRITICAL: img2img renders a SINGLE static frame. Motion verbs ("raises", "lifts",
-  "turns", "blinks") cannot be shown in a single image — describe WHERE body parts
-  ARE, not what they are doing:
-  Good: "character's left hand is now at chest level holding pocket watch near face",
-        "character's head is turned 20 degrees left",
-        "character's eyes are half-closed"
-  Bad: "character blinks slowly", "arm raises slightly", "character turns left",
+- modifier_prompt: 3-12 words. ONE small change in the same frame.
+  Describe the final still pose, not an action in progress.
+  Good: "same shot, same light — head turned left"
+  Good: "same shot, same light — left arm lowered, eyes closed"
+  Bad: "character blinks slowly", "character runs and jumps",
        "more dynamic", "intense motion", "energy shift"
-- CRITICAL — include enough context for pixel-perfect img2img:
-  Start modifier_prompt with "same [pose], same [camera_angle], same [lighting] — [static end-state]"
-  Example: "same medium shot, same eye level, same neon glow — character's right hand is now at face level, holding the cracked pocket watch 6 inches from eyes"
-  The img2img model sees pixels but not your storyboard. Without this context, "hand raised" could:
-  (a) raise the wrong arm, (b) not move at all, (c) shift the entire torso position, (d) fade randomly
-CONTINUATION FRAME STRENGTH RULES — CRITICAL:
-Strength controls how much the image changes. Values below 0.50 are INVISIBLE in video.
-
-  - Subtle motion (blink, breath, hair sway, light flicker): strength 0.50–0.60
-  - Moderate motion (arm raise, head turn, camera pan, lighting shift): strength 0.65–0.75
-  - Strong motion (body rotation, zoom, dramatic scene element change): strength 0.75–0.88
-  - NEVER generate strength below 0.50 — values of 0.17–0.35 produce invisible changes
-  - Motion must be clearly visible in a short hold; describe a distinct end state per frame
-- what_changes: human-readable description for logging
+- Start with "same shot, same light —" so the model keeps the frame.
+- Change only the pose. Keep the same place, shot, angle and light.
+- strength: 0.40-0.50 for a small change (head turn, eyes, small arm move),
+  0.50-0.60 for a medium change (full arm raise, step forward),
+  0.60-0.75 for a big change (turn around, kneel, sit down).
+  Never use strength above 0.75 — the face and clothes change.
+- what_changes: short note for the log
 - NO full_prompt on CONTINUATION frames
 """
 
@@ -165,19 +144,19 @@ FAST_MODE_JSON_SCHEMA = '''
           "frame_id": 1,
           "timestamp": 0.0,
           "type": "KEYFRAME",
-          "full_prompt": "scene description, {{style_anchor}}, {{character_anchor}}",
-          "visual_state": "all persistent elements that continue into next frames",
-          "subject_pose": "how character is positioned",
-          "camera_angle": "wide shot or closeup etc",
-          "lighting": "lighting description",
-          "what_changes": "human readable description (optional)"
+          "full_prompt": "{{character_anchor}}, rain-soaked neon street at night, medium shot, standing, facing camera, neon light from the right",
+          "visual_state": "same neon street, same medium shot, same neon light from the right",
+          "subject_pose": "standing, facing camera",
+          "camera_angle": "medium shot, eye level",
+          "lighting": "neon light from the right",
+          "what_changes": "optional"
         },
         {
           "frame_id": 2,
           "timestamp": 0.5,
           "type": "CONTINUATION",
-          "full_prompt": "same [persistent elements], [what changes], {{character_anchor}}",
-          "what_changes": "what changed in this frame"
+          "full_prompt": "same street, same medium shot, same light, head turned left",
+          "what_changes": "head turned left"
         }
       ]
     }
@@ -207,19 +186,19 @@ QUALITY_MODE_JSON_SCHEMA = '''
           "frame_id": 1,
           "timestamp": 0.0,
           "type": "KEYFRAME",
-          "full_prompt": "ENVIRONMENT first, lighting, style, then {character_anchor} — see prompt order rules above",
-          "subject_pose": "how character is positioned",
-          "camera_angle": "camera angle description",
-          "lighting": "lighting description",
+          "full_prompt": "rain-soaked neon street at night, medium shot, standing, facing camera, neon light from the right",
+          "subject_pose": "standing, facing camera",
+          "camera_angle": "medium shot, eye level",
+          "lighting": "neon light from the right",
           "what_changes": "optional"
         },
         {
           "frame_id": 2,
           "timestamp": 0.5,
           "type": "CONTINUATION",
-          "modifier_prompt": "same medium shot, same eye level, same neon glow — character's right hand is now at face level holding the cracked pocket watch 6 inches from eyes",
-          "strength": 0.65,
-          "what_changes": "what changed"
+          "modifier_prompt": "same shot, same light — head turned left",
+          "strength": 0.45,
+          "what_changes": "head turned left"
         }
       ]
     }
@@ -307,8 +286,8 @@ Rules for the plan:
 FRAME CONTENT RULES
 ══════════════════════════════════════════════
 - Fill every planned slot. Do NOT invent new timestamps or frame counts.
-- KEYFRAME prompts establish the scene: environment, lighting, style tokens, anchor token last
-- CONTINUATION frames describe one clear static end-state change from the previous frame
+- KEYFRAME prompts establish the scene in 8-20 words: place, shot, pose, light
+- CONTINUATION frames describe one small static pose change in the same scene
 - One single locked character only — no crowds, no second character
 """
     else:
@@ -327,6 +306,25 @@ Style anchor: {anchor["style_anchor"]}
 For Fast mode prompts, use the literal token {{character_anchor}} where
 the character anchor text goes, and {{style_anchor}} where the style anchor goes.
 These tokens will be substituted programmatically.
+
+══════════════════════════════════════════════
+SIMPLICITY RULES — MOST IMPORTANT
+══════════════════════════════════════════════
+The image model is small (SD 1.5). It can draw ONE character, ONE place and
+ONE simple pose per image. A complex or vague prompt produces a bad image.
+
+1. Every frame prompt is SHORT: 8-20 words. One idea per image.
+2. ONE location per scene. Every frame in a scene stays in the same place,
+   with the same light and the same outfit.
+3. ONE small change per continuation frame. Example: head turned left, arm
+   lowered, eyes closed, step forward. Not two changes, not a new action.
+4. Use only concrete visual words (place, shot, pose, light). Do not use
+   story words, metaphors or abstract emotions in prompts.
+5. ONE character only. No crowds, no second person, no background people.
+6. Do not write hair, eyes or clothing in frame prompts. The locked anchor
+   is added to every prompt by the system.
+7. Narrative and what_changes are notes for the log. They are not sent to the
+   image model, so do not pack extra story detail into them.
 
 ══════════════════════════════════════════════
 AUDIO ANALYSIS
@@ -416,8 +414,8 @@ STRUCTURE REQUIREMENTS
 - Generation mode in output: "{generation_mode}" (lowercase)
 - The "type" field for each frame MUST be exactly "KEYFRAME" or "CONTINUATION" (uppercase)
 - The scenes array MUST be a top-level required field; frames are nested inside each scene
-- For CONTINUATION frames in Quality mode include modifier_prompt and strength (0.50-0.88)
-- For all frames in Fast mode include full_prompt (continuations use "same ..." persistent elements + {{character_anchor}})
+- For CONTINUATION frames in Quality mode include modifier_prompt and strength (0.40-0.75)
+- For all frames in Fast mode include full_prompt (short: "same place, same shot, one small change")
 
 Return ONLY valid JSON. Do not include any text before or after the JSON.
 """

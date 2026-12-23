@@ -35,8 +35,9 @@ DEFAULT_DENSITY = "standard"
 VALID_CLIP_LENGTHS = (10, 20, 30)
 DEFAULT_CLIP_LENGTH = 30
 
-# Scene pacing: roughly one keyframe every 4 seconds.
-SECONDS_PER_SCENE = 4.0
+# Scene pacing: roughly one keyframe every 5 seconds. Longer scenes mean fewer
+# character/style resets and simpler, easier-to-draw storyboards.
+SECONDS_PER_SCENE = 5.0
 MIN_SCENE_SECONDS = 1.5
 
 
@@ -213,7 +214,7 @@ def _scene_count_for(clip_length: float, total_images: int) -> int:
     # Each scene needs at least 1 keyframe + 1 continuation
     max_by_images = max(1, total_images // 2)
     max_by_gap = max(1, int(clip_length // MIN_SCENE_SECONDS))
-    return max(1, min(target, max_by_images, max_by_gap, 12))
+    return max(1, min(target, max_by_images, max_by_gap, 8))
 
 
 def _choose_keyframe_times(audio_data, clip_length: float, scene_count: int) -> List[float]:
