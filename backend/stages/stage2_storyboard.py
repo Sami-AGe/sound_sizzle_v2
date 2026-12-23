@@ -215,6 +215,24 @@ def generate_storyboard(
     )
     clip_length = normalize_clip_length(clip_length, audio_data.duration)
     density = normalize_density(density)
+
+    # ── Dynamic frame allocation ("alloc" density) ───────────────────────────
+    # The LLM writes a scene outline first; then code decides how many images
+    # each scene gets and drops weak scenes when the budget is too small.
+    if density == "alloc":
+        return _generate_storyboard_alloc(
+            audio_data=audio_data,
+            style_name=style_name,
+            style_description=style_description,
+            style_trigger_word=style_trigger_word,
+            max_retries=max_retries,
+            save_path=save_path,
+            generation_mode=generation_mode,
+            style_key=style_key,
+            detected_mood=detected_mood,
+            clip_length=clip_length,
+        )
+
     frame_plan = build_frame_plan(audio_data, clip_length=clip_length, density=density)
     num_scenes = len(frame_plan.scenes)
     print(f"[Stage 2] Director plan: {clip_length:.1f}s, density={density} "
@@ -343,6 +361,279 @@ def generate_storyboard(
                 raise RuntimeError(f"Failed to parse storyboard JSON after {max_retries} attempts: {e}")
 
     raise RuntimeError("Unexpected exit from retry loop")
+
+
+def _generate_storyboard_alloc(
+    audio_data,
+    style_name,
+    style_description,
+    style_trigger_word,
+    max_retries,
+    save_path,
+    generation_mode,
+    style_key,
+    detected_mood,
+    clip_length,
+):
+    """Stage 2 for the "alloc" density (dynamic frame allocation).
+
+    Call 1: character anchor (same as the normal path).
+    Call 2: scene OUTLINE — one action, action states and an importance score
+            per scene (no frame slots).
+    Then code allocates the image budget and drops weak scenes if needed.
+    """
+    from director import target_image_count, alloc_scene_count, _choose_keyframe_times
+    from utils.prompt_builder import build_alloc_outline_prompt
+
+    budget = target_image_count(clip_length, "alloc")
+    n_candidates = alloc_scene_count(clip_length, budget)
+    keyframes = _choose_keyframe_times(audio_data, clip_length, n_candidates)
+    candidates = []
+    for i, kf in enumerate(keyframes):
+        start = kf
+        end = keyframes[i + 1] if i + 1 < len(keyframes) else clip_length
+        candidates.append({
+            "scene_id": i + 1,
+            "start_time": round(float(start), 3),
+            "end_time": round(float(end), 3),
+        })
+    print(f"[Stage 2] Alloc mode: {clip_length:.1f}s, budget {budget} images, "
+          f"{n_candidates} candidate scenes (director drops weak ones if needed)")
+
+    # ── CALL 1: Character anchor ────────────────────────────────────────────
+    anchor = generate_character_anchor(audio_data, style_name, style_trigger_word)
+    if anchor is None or not anchor.get("short_anchor_text"):
+        raise ValueError(
+            "Character anchor generation failed — storyboard aborted. "
+            "Check Gemini API key."
+        )
+
+    from models.lora_registry import STYLE_LORAS, MOOD_GRADES
+    style_info = STYLE_LORAS.get(style_key, STYLE_LORAS["none"])
+    mood_info = MOOD_GRADES.get(detected_mood, MOOD_GRADES["neutral"])
+    style_block = f"\n\nART STYLE: {style_info['stage2_direction']}" if style_info.get("stage2_direction") else ""
+    mood_block = (
+        f"\nMOOD DIRECTION: {mood_info['stage2_direction']}"
+        f"\nAVOID IN ALL SCENES: {mood_info['stage2_negative']}"
+    ) if mood_info.get("stage2_direction") else ""
+    enhanced_system_prompt = SYSTEM_PROMPT + style_block + mood_block
+
+    prompt = build_alloc_outline_prompt(
+        audio_data=audio_data,
+        anchor=anchor,
+        style_name=style_name,
+        style_description=style_description,
+        style_trigger_word=style_trigger_word,
+        generation_mode=generation_mode,
+        candidates=candidates,
+        budget=budget,
+    )
+    print(f"[Stage 2] Generating alloc scene outline for {n_candidates} candidate scenes...")
+    print(f"[Stage 2] Sending to Gemini model: {STORYBOARD_MODEL}")
+
+    for attempt in range(max_retries):
+        try:
+            response = model.generate_content(
+                f"{enhanced_system_prompt}\n\n{prompt}",
+                generation_config=genai.GenerationConfig(
+                    temperature=0.75,
+                    max_output_tokens=8192,
+                    response_mime_type="application/json",
+                )
+            )
+            raw_json = strip_json_fences(response.text.strip())
+            try:
+                outline = json.loads(raw_json)
+            except json.JSONDecodeError:
+                outline = json.loads(fix_json(raw_json))
+            if not isinstance(outline, dict):
+                raise ValueError("Alloc outline is not a JSON object")
+
+            storyboard = _build_alloc_storyboard(
+                outline=outline,
+                audio_data=audio_data,
+                anchor=anchor,
+                candidates=candidates,
+                budget=budget,
+                clip_length=clip_length,
+                generation_mode=generation_mode,
+            )
+            if save_path:
+                os.makedirs(os.path.dirname(save_path), exist_ok=True)
+                with open(save_path, "w") as f:
+                    json.dump(storyboard.model_dump(), f, indent=2)
+                print(f"[Stage 2] Storyboard saved to: {save_path}")
+            return storyboard
+        except (json.JSONDecodeError, ValueError, KeyError) as e:
+            print(f"[Stage 2] Alloc attempt {attempt + 1}/{max_retries} failed: {e}")
+            if attempt < max_retries - 1:
+                prompt += (
+                    "\n\nIMPORTANT: You must respond with ONLY valid JSON. "
+                    "Do not use markdown code fences. Do not add any text before or after the JSON."
+                )
+                time.sleep(1)
+            else:
+                raise RuntimeError(
+                    f"Failed to parse alloc storyboard JSON after {max_retries} attempts: {e}"
+                )
+
+    raise RuntimeError("Unexpected exit from alloc retry loop")
+
+
+def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
+                            clip_length, generation_mode):
+    """Allocates the image budget, drops weak scenes, and turns the outline
+    into a normal Storyboard (same schema as the normal path)."""
+    from director import allocate_dynamic_frames, build_alloc_plan, default_transition
+    from models.schemas import FrameDirective, FrameType, Scene, GenerationMode
+
+    valid_transitions = {"glitch_cut", "hard_cut", "flash_cut", "dissolve"}
+    llm_scenes = outline.get("scenes") or []
+    if not isinstance(llm_scenes, list):
+        llm_scenes = []
+    by_id = {}
+    for sc in llm_scenes:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            by_id[int(sc.get("scene_id"))] = sc
+        except (TypeError, ValueError):
+            pass
+
+    specs = []
+    content_by_id = {}
+    for i, cand in enumerate(candidates):
+        sc = by_id.get(cand["scene_id"])
+        if sc is None and i < len(llm_scenes) and isinstance(llm_scenes[i], dict):
+            sc = llm_scenes[i]
+        sc = sc or {}
+        states = sc.get("action_states") or []
+        if not isinstance(states, list):
+            states = []
+        states = [str(x).strip() for x in states if str(x).strip()][:7]
+        action_type = str(sc.get("action_type") or "still").strip().lower()
+        if action_type in ("still", "static", "hold", "none"):
+            action_type = "still"
+            states = []   # a still scene spends 1 image
+        try:
+            importance = int(sc.get("importance") or 3)
+        except (TypeError, ValueError):
+            importance = 3
+        specs.append({
+            "scene_id": cand["scene_id"],
+            "start_time": cand["start_time"],
+            "end_time": cand["end_time"],
+            "action_type": action_type,
+            "importance": max(1, min(5, importance)),
+            "n_states": len(states),
+        })
+        content_by_id[cand["scene_id"]] = {"scene": sc, "states": states}
+
+    allocation = allocate_dynamic_frames(specs, budget)
+    kept_ids = {a["scene_id"] for a in allocation}
+    dropped = [s["scene_id"] for s in specs if s["scene_id"] not in kept_ids]
+    plan = build_alloc_plan(audio_data, clip_length, allocation)
+
+    print(f"[Stage 2] Alloc decision: budget {budget} images -> {plan.total_images} images, "
+          f"{len(plan.scenes)} scene(s) kept, dropped {dropped if dropped else 'none'}")
+    for a in allocation:
+        print(f"[Stage 2]   scene {a['scene_id']}: {a['action_type']} ({a['profile']}) -> "
+              f"{a['frames']} image(s), strength={a['strength']}, "
+              f"time {a['start_time']:.2f}-{a['end_time']:.2f}s")
+
+    new_scenes = []
+    for s_idx, p_scene in enumerate(plan.scenes):
+        src = content_by_id.get(p_scene.scene_id, {})
+        sc = src.get("scene", {})
+        states = src.get("states", [])
+        setting = str(sc.get("setting") or "a vivid cinematic environment").strip()
+        narrative = str(sc.get("narrative") or f"Scene {s_idx + 1}").strip()
+        mood = str(sc.get("mood") or audio_data.detected_mood or "neutral").strip()
+        palette = str(sc.get("color_palette") or "rich cinematic colors").strip()
+        llm_transition = sc.get("transition_from_previous")
+        if s_idx == 0:
+            transition = llm_transition if llm_transition in valid_transitions else "dissolve"
+        elif llm_transition in valid_transitions:
+            transition = llm_transition
+        else:
+            transition = default_transition(audio_data, p_scene.start_time)
+        scene_seed = (p_scene.scene_id * 7919 + 104729) % 2147483647
+        camera_angle = str(sc.get("shot") or sc.get("camera_angle") or "").strip() or None
+        subject_pose = str(sc.get("subject_pose") or "").strip() or None
+        lighting = str(sc.get("lighting") or "").strip() or None
+        kf_prompt = (str(sc.get("keyframe_prompt") or sc.get("full_prompt") or "").strip()
+                     or f"{setting}, {camera_angle or 'medium shot'}, "
+                        f"{subject_pose or 'standing'}, {lighting or 'soft light'}")
+        kf_prompt = _limit_words(kf_prompt, 22)
+
+        frames = []
+        for j, slot in enumerate(plan.frames_for_scene(p_scene.scene_id)):
+            ftype = FrameType.KEYFRAME if slot.type == "KEYFRAME" else FrameType.CONTINUATION
+            if ftype == FrameType.KEYFRAME:
+                frames.append(FrameDirective(
+                    frame_id=slot.frame_id,
+                    timestamp=slot.timestamp,
+                    type=ftype,
+                    hold_duration=slot.hold_duration,
+                    full_prompt=kf_prompt,
+                    subject_pose=subject_pose,
+                    camera_angle=camera_angle,
+                    lighting=lighting,
+                    what_changes="keyframe",
+                ))
+            else:
+                state = states[j - 1] if (j - 1) < len(states) else "small pose change"
+                if generation_mode == "fast":
+                    frames.append(FrameDirective(
+                        frame_id=slot.frame_id,
+                        timestamp=slot.timestamp,
+                        type=ftype,
+                        hold_duration=slot.hold_duration,
+                        full_prompt=_limit_words(f"same scene, {state}", 22),
+                        what_changes=state,
+                    ))
+                else:
+                    frames.append(FrameDirective(
+                        frame_id=slot.frame_id,
+                        timestamp=slot.timestamp,
+                        type=ftype,
+                        hold_duration=slot.hold_duration,
+                        modifier_prompt=_limit_words(f"same shot, same light — {state}", 18),
+                        strength=p_scene.strength,
+                        what_changes=state,
+                    ))
+
+        new_scenes.append(Scene(
+            scene_id=s_idx + 1,
+            scene_seed=scene_seed,
+            start_time=p_scene.start_time,
+            end_time=p_scene.end_time,
+            narrative=narrative,
+            setting=setting,
+            mood=mood,
+            color_palette=palette,
+            transition_from_previous=transition,
+            frames=frames,
+        ))
+
+    main_story = str(outline.get("main_story") or "A short visual story.").strip()
+    storyboard = Storyboard(
+        generation_mode=GenerationMode(generation_mode),
+        main_story=main_story,
+        total_scenes=len(new_scenes),
+        scenes=new_scenes,
+        character_anchor=CharacterAnchor(**anchor),
+        subject_reference_prompt=anchor.get("reference_prompt", ""),
+    )
+    if generation_mode == "fast":
+        storyboard.style_anchor = anchor["style_anchor"]
+
+    warnings = validate_storyboard(storyboard, generation_mode=generation_mode)
+    for w in warnings:
+        print(f"[Stage 2] WARNING: {w}")
+    print(f"[Stage 2] Alloc storyboard ready: {storyboard.total_scenes} scene(s), "
+          f"{plan.total_images} image(s)")
+    return storyboard
 
 
 def _limit_words(text: str, max_words: int) -> str:

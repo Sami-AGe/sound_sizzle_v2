@@ -77,6 +77,7 @@ def run_pipeline(
     clip_length=None,
     density=None,
     interpolation=None,
+    clip_start=0.0,
     resume: bool = False,
 ) -> dict:
     """Runs (or resumes) the complete AudioStory pipeline."""
@@ -85,6 +86,10 @@ def run_pipeline(
     clip_length, density, interpolation, max_frames = _resolve_settings(
         clip_length, density, interpolation, max_frames
     )
+    try:
+        clip_start = max(0.0, float(clip_start or 0.0))
+    except (TypeError, ValueError):
+        clip_start = 0.0
 
     if job_id is None:
         job_id = progress_job_id if progress_job_id else str(uuid.uuid4())[:8]
@@ -115,6 +120,7 @@ def run_pipeline(
                 "generation_mode": generation_mode,
                 "max_frames": max_frames,
                 "clip_length": clip_length,
+                "clip_start": clip_start,
                 "density": density,
                 "interpolation": interpolation,
                 "gen_params": gen_params or {},
@@ -126,14 +132,14 @@ def run_pipeline(
     log_progress(progress_job_id, f"Audio: {audio_path}", "info")
     log_progress(progress_job_id, f"Style: {style_key} ({style['display_name']})", "info")
     log_progress(progress_job_id,
-                 f"Mode: {generation_mode} | Clip: {clip_length:.0f}s | Density: {density} | "
+                 f"Mode: {generation_mode} | Clip: {clip_length:.0f}s at {clip_start:.1f}s | Density: {density} | "
                  f"Interpolation: {'on' if interpolation else 'off'}", "info")
 
     print(f"\n{'='*50}")
     print(f"JOB {job_id} {'RESUMED' if resume else 'STARTED'}")
     print(f"Audio: {audio_path}")
     print(f"Style: {style_key} ({style['display_name']})")
-    print(f"Mode: {generation_mode} | Clip: {clip_length:.0f}s | Density: {density} | Interp: {interpolation}")
+    print(f"Mode: {generation_mode} | Clip: {clip_length:.0f}s at {clip_start:.1f}s | Density: {density} | Interp: {interpolation}")
     print(f"{'='*50}\n")
 
     try:
@@ -169,6 +175,7 @@ def run_pipeline(
                 save_path=os.path.join(job_dir, "audio_data.json"),
                 max_frames=max_frames,
                 clip_length=clip_length,
+                clip_start=clip_start,
             )
             log_progress(progress_job_id,
                 f"[Stage 1] Complete in {time.time()-ts:.1f}s. Mood: {audio_data.detected_mood}", "success")
@@ -261,6 +268,7 @@ def run_pipeline(
                 detected_mood=audio_data.detected_mood,
                 clip_length=clip_length,
                 interpolation=interpolation,
+                clip_start=clip_start,
             )
         except Exception as e:
             mark_interrupted(progress_job_id, f"Stage 4 failed: {e}")
@@ -286,6 +294,7 @@ def run_pipeline(
             "total_frames": frame_set.total_frames,
             "max_frames_target": max_frames,
             "clip_length": clip_length,
+            "clip_start": clip_start,
             "density": density,
             "interpolation": interpolation,
             "effects_applied": final_video.effects_applied,
@@ -344,6 +353,7 @@ def resume_pipeline(job_id: str) -> dict:
         clip_length=params.get("clip_length"),
         density=params.get("density"),
         interpolation=params.get("interpolation"),
+        clip_start=params.get("clip_start", 0.0),
         resume=True,
     )
 

@@ -1,9 +1,10 @@
 """
 AudioStory — Stage 1: Audio Analysis
 
-Analyzes a short audio clip (10/20/30s) and extracts a complete emotional and
-structural fingerprint. Uses local librosa/whisper plus optional LLM mood
-classification (Groq); falls back to audio features when no key is available.
+Analyzes the WHOLE song, then maps the analysis onto the selected slice
+(10/20/30s). Tempo, beat grid, energy and major moments come from the full
+track, so a clip that is looped over the song keeps the song's timing.
+Uses local librosa/whisper plus optional LLM mood classification (Groq).
 
 Outputs: AudioAnalysisResult (with JSON serialization to disk)
 """
@@ -150,12 +151,83 @@ def _detect_mood(transcript: str, tempo: float, avg_energy: float, groq_client,
         return _feature_mood(tempo, avg_energy, brightness, zcr)
 
 
+def _clip_series(times, values, start, end):
+    """Keeps the points inside [start, end) and shifts them to clip time."""
+    ts, vs = [], []
+    for t, v in zip(times, values):
+        if start <= float(t) < end:
+            ts.append(float(t) - start)
+            vs.append(float(v))
+    return ts, vs
+
+
+def _clip_times(times, start, end):
+    """Keeps the timestamps inside [start, end) and shifts them to clip time."""
+    return [float(t) - start for t in times if start <= float(t) < end]
+
+
+def _sections_for_slice(full_sections, start, end):
+    """Full-song sections, cut to the clip window and shifted to clip time."""
+    out = []
+    for s in full_sections:
+        a = max(float(s["start"]), start)
+        b = min(float(s["end"]), end)
+        if b - a < 0.05:
+            continue
+        out.append({
+            "label": s["label"],
+            "start": round(a - start, 3),
+            "end": round(b - start, 3),
+            "avg_energy": s["avg_energy"],
+            "energy_label": s["energy_label"],
+        })
+    return out
+
+
+def detect_major_moments(onset_times, rms_values, rms_timestamps, count,
+                         start=None, end=None):
+    """Picks the few biggest hits (loud onset + rising energy) in a window.
+
+    Impact is scored on the full-song arrays. Stage 4 fires visual effects
+    only at these timestamps, so they must stay sparse.
+    """
+    if not onset_times or not rms_values or not rms_timestamps:
+        return []
+    from utils.audio_utils import get_energy_at_time
+
+    last_t = float(rms_timestamps[-1])
+    scored = []
+    for t in onset_times:
+        t = float(t)
+        if start is not None and t < start:
+            continue
+        if end is not None and t >= end:
+            continue
+        e = get_energy_at_time(rms_values, rms_timestamps, t)
+        before = get_energy_at_time(rms_values, rms_timestamps, max(0.0, t - 0.35))
+        after = get_energy_at_time(rms_values, rms_timestamps, min(last_t, t + 0.35))
+        rise = max(0.0, after - before)
+        scored.append((0.55 * e + 0.45 * rise, t))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked = []
+    for _impact, t in scored:
+        if len(picked) >= count:
+            break
+        if any(abs(t - p) < 1.2 for p in picked):
+            continue
+        picked.append(t)
+    return sorted(picked)
+
+
 def analyze_audio(
     audio_path: str,
     whisper_model_size: str = WHISPER_MODEL_SIZE,
     save_path: str = None,
     max_frames: int = None,
-    clip_length: float = None
+    clip_length: float = None,
+    clip_start: float = 0.0
 ) -> AudioAnalysisResult:
     """
     Main entry point: load audio, extract all features, transcribe, and
@@ -180,21 +252,33 @@ def analyze_audio(
     """
     print(f"[Stage 1] Loading audio: {audio_path}")
 
-    # ── Load audio (clip length is selectable: 10 / 20 / 30s) ───────────────
+    # ── Load the WHOLE song ─────────────────────────────────────────────────
+    # Tempo, beat grid, energy and major moments are measured on the full
+    # track. The selected slice is cut from that analysis, so a clip that is
+    # looped over the song keeps the song's real timing and dynamics.
     try:
         clip_seconds = float(clip_length) if clip_length else float(os.environ.get("CLIP_LENGTH", "30"))
     except (TypeError, ValueError):
         clip_seconds = 30.0
     clip_seconds = max(1.0, min(30.0, clip_seconds))
-    y, sr = librosa.load(audio_path, duration=clip_seconds, mono=True)
-    duration = float(librosa.get_duration(y=y, sr=sr))
-    print(f"[Stage 1] Duration: {duration:.2f}s, Sample rate: {sr}Hz")
+    y_full, sr = librosa.load(audio_path, mono=True)
+    full_duration = float(librosa.get_duration(y=y_full, sr=sr))
+    try:
+        start = float(clip_start) if clip_start else 0.0
+    except (TypeError, ValueError):
+        start = 0.0
+    start = max(0.0, min(start, max(0.0, full_duration - 1.0)))
+    duration = min(clip_seconds, max(0.1, full_duration - start))
+    end = start + duration
+    y = y_full[int(round(start * sr)):int(round(end * sr))]
+    print(f"[Stage 1] Full song: {full_duration:.2f}s | slice: {start:.2f}s–{end:.2f}s "
+          f"({duration:.2f}s) | Sample rate: {sr}Hz")
 
-    # ── Tempo and beats ──────────────────────────────────────────────────────
+    # ── Tempo and beats (whole song) ────────────────────────────────────────
     # librosa 0.11 returns tempo as float when aggregate is default
-    tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, units='frames')
+    tempo, beat_frames = librosa.beat.beat_track(y=y_full, sr=sr, units='frames')
     tempo = float(tempo) if hasattr(tempo, '__iter__') else float(tempo)
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr).tolist()
+    beat_times_full = librosa.frames_to_time(beat_frames, sr=sr).tolist()
 
     # Octave correction: librosa often locks onto double- (or half-) time.
     # Job 1b0db6d8's audio reported 234.9 BPM (beat spacing 0.255s) where the
@@ -208,36 +292,43 @@ def analyze_audio(
         tempo *= 2.0
     if abs(tempo - _orig_tempo) > 0.1:
         print(f"[Stage 1] Tempo octave-folded: {_orig_tempo:.1f} → {tempo:.1f} BPM")
-    print(f"[Stage 1] Tempo: {tempo:.1f} BPM, Beats detected: {len(beat_times)}")
+    print(f"[Stage 1] Tempo: {tempo:.1f} BPM, Beats in song: {len(beat_times_full)}")
 
-    # ── Onset detection (hits and drops) ────────────────────────────────────
+    # ── Onset detection (hits and drops, whole song) ────────────────────────
     onset_frames = librosa.onset.onset_detect(
-        y=y, sr=sr,
+        y=y_full, sr=sr,
         units='time',
         delta=0.2,          # sensitivity — lower = more onsets detected
         wait=5              # minimum gap between onsets (frames)
     )
-    onset_times = onset_frames.tolist()
-    print(f"[Stage 1] Onsets detected: {len(onset_times)}")
+    onset_times_full = onset_frames.tolist()
+    print(f"[Stage 1] Onsets in song: {len(onset_times_full)}")
 
-    # ── RMS Energy over time ────────────────────────────────────────────────
+    # ── RMS Energy over time (whole song, normalized against the whole song) ─
     hop_length = 512
     frame_length = 2048
-    rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
+    rms_full = librosa.feature.rms(y=y_full, frame_length=frame_length, hop_length=hop_length)[0]
 
     # Normalize to 0-1 range safely
-    rms_max = rms.max() if rms.max() > 0 else 1.0
-    rms_normalized = (rms / rms_max).tolist()
-    rms_timestamps = librosa.frames_to_time(
-        np.arange(len(rms)), sr=sr, hop_length=hop_length
+    rms_max = rms_full.max() if rms_full.max() > 0 else 1.0
+    rms_normalized_full = (rms_full / rms_max).tolist()
+    rms_timestamps_full = librosa.frames_to_time(
+        np.arange(len(rms_full)), sr=sr, hop_length=hop_length
     ).tolist()
+    # Quiet slices stay quiet relative to the whole song.
+    rms_timestamps, rms_normalized = _clip_series(
+        rms_timestamps_full, rms_normalized_full, start, end
+    )
 
-    # ── Spectral features ───────────────────────────────────────────────────
-    spectral_centroid = librosa.feature.spectral_centroid(y=y, sr=sr)[0]
+    # ── Spectral features (whole song, normalized globally) ─────────────────
+    spectral_centroid = librosa.feature.spectral_centroid(y=y_full, sr=sr)[0]
     sc_max = spectral_centroid.max() if spectral_centroid.max() > 0 else 1.0
-    sc_normalized = (spectral_centroid / sc_max)
-    sc_mean = float(np.mean(sc_normalized))
-    sc_over_time = sc_normalized.tolist()
+    sc_normalized_full = (spectral_centroid / sc_max).tolist()
+    _, sc_over_time = _clip_series(
+        rms_timestamps_full[:len(sc_normalized_full)], sc_normalized_full, start, end
+    )
+    sc_mean = (float(np.mean(sc_over_time)) if sc_over_time
+               else float(np.mean(sc_normalized_full)))
 
     # ── Chroma (harmonic content, 12 pitch classes) ──────────────────────────
     chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
@@ -253,9 +344,20 @@ def analyze_audio(
     # ── Transcription (Whisper) ──────────────────────────────────────────────
     transcript = None
     try:
+        import tempfile
+        import soundfile as sf
         print(f"[Stage 1] Loading Whisper model: {whisper_model_size}")
         model = whisper.load_model(whisper_model_size)
-        result = model.transcribe(audio_path)
+        tmp_wav = None
+        try:
+            # Transcribe only the selected slice (fast), not the whole song.
+            fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            sf.write(tmp_wav, y, sr)
+            result = model.transcribe(tmp_wav)
+        finally:
+            if tmp_wav and os.path.exists(tmp_wav):
+                os.remove(tmp_wav)
         transcript = result["text"].strip()
         print(f"[Stage 1] Transcript: {transcript[:80]}{'...' if len(transcript) > 80 else ''}")
     except Exception as e:
@@ -270,40 +372,67 @@ def analyze_audio(
                                  brightness=sc_mean, zcr=zcr)
     print(f"[Stage 1] Mood detected: {detected_mood} (energy={avg_energy:.2f}, brightness={sc_mean:.2f})")
 
-    # ── Energy Sections (structural segments) ────────────────────────────────
-    energy_sections = segment_energy(rms_normalized, rms_timestamps, duration)
+    # ── Energy Sections (structural segments of the whole song) ──────────────
+    full_sections = segment_energy(rms_normalized_full, rms_timestamps_full, full_duration)
+    energy_sections = _sections_for_slice(full_sections, start, end)
+    if not energy_sections:
+        energy_sections = segment_energy(rms_normalized, rms_timestamps, duration)
 
-    # Approximate downbeats: first beat of every 4-beat bar. Used by the director
-    # to prefer bar starts for scene keyframes.
-    downbeat_times = beat_times[::4] if beat_times else []
+    # Approximate downbeats: first beat of every 4-beat bar, from the full song.
+    # Used by the director to prefer bar starts for scene keyframes.
+    downbeat_times_full = beat_times_full[::4] if beat_times_full else []
 
-    # ── Detect unique moments for keyframe placement ─────────────────────────
-    # Create a temporary AudioAnalysisResult to pass to detect_unique_moments
+    # ── Detect unique moments on the whole song, then keep those in the slice ─
     _analysis_stub = AudioAnalysisResult(
-        duration=duration,
+        duration=full_duration,
         tempo=tempo,
-        beat_times=beat_times,
-        onset_times=onset_times,
-        rms_values=rms_normalized,
-        rms_timestamps=rms_timestamps,
+        beat_times=beat_times_full,
+        onset_times=onset_times_full,
+        rms_values=rms_normalized_full,
+        rms_timestamps=rms_timestamps_full,
         spectral_centroid_mean=sc_mean,
-        spectral_centroid_over_time=sc_normalized.tolist(),
+        spectral_centroid_over_time=sc_normalized_full,
         chroma_mean=chroma_mean,
         mfcc_mean=mfcc_mean,
         zero_crossing_rate=zcr,
         transcript=transcript,
         detected_mood=detected_mood,
-        energy_sections=energy_sections,
+        energy_sections=full_sections,
     )
-    # Detect extra scenes worth of moments so the storyboard can pick keyframes
-    # from the most distinctive audio points. Pass max_frames so the moment
-    # count scales with the target frame resolution.
-    # Use max(max_frames, 30) so short audio gets enough unique moments even if
-    # max_frames isn't provided yet — Stage 1 runs before Stage 2 knows the
-    # target, so we scale the moment count to the configured MAX_FRAMES env var.
     _max_frames_eff = max_frames or int(os.environ.get("MAX_FRAMES", "30"))
     _num_scenes_for_moments = determine_scene_count(_analysis_stub, max_frames=_max_frames_eff)
-    detect_unique_moments(_analysis_stub, num_scenes=_num_scenes_for_moments)
+    _full_moments = detect_unique_moments(_analysis_stub, num_scenes=_num_scenes_for_moments)
+    unique_moments = []
+    for m in _full_moments or []:
+        mt = float(m["timestamp"])
+        if start <= mt < end:
+            item = dict(m)
+            item["timestamp"] = round(mt - start, 2)
+            unique_moments.append(item)
+    _analysis_stub.unique_moments = unique_moments
+
+    # Clip-time series for the selected slice
+    beat_times = _clip_times(beat_times_full, start, end)
+    onset_times = _clip_times(onset_times_full, start, end)
+    downbeat_times = _clip_times(downbeat_times_full, start, end)
+    _, spectral_flux = _clip_series(
+        rms_timestamps_full, _analysis_stub.spectral_flux or [], start, end
+    )
+    _, novelty_scores = _clip_series(
+        rms_timestamps_full, _analysis_stub.novelty_scores or [], start, end
+    )
+
+    # ── Major moments: the few biggest hits inside the slice ────────────────
+    # Impact is scored on the whole song, so the slice keeps the song's real
+    # drops and peaks. Stage 4 fires visual effects only at these times.
+    major_count = max(1, int(round(duration / 7.5)))
+    major_full = detect_major_moments(
+        onset_times_full, rms_normalized_full, rms_timestamps_full,
+        count=major_count, start=start, end=end,
+    )
+    major_moments = [round(t - start, 2) for t in major_full]
+    print(f"[Stage 1] Slice: {len(beat_times)} beats, {len(onset_times)} onsets, "
+          f"{len(unique_moments)} unique moments, major moments at {major_moments}")
 
     analysis = AudioAnalysisResult(
         duration=duration,
@@ -313,7 +442,7 @@ def analyze_audio(
         rms_values=rms_normalized,
         rms_timestamps=rms_timestamps,
         spectral_centroid_mean=sc_mean,
-        spectral_centroid_over_time=sc_normalized.tolist(),
+        spectral_centroid_over_time=sc_over_time,
         chroma_mean=chroma_mean,
         mfcc_mean=mfcc_mean,
         zero_crossing_rate=zcr,
@@ -321,9 +450,12 @@ def analyze_audio(
         detected_mood=detected_mood,
         energy_sections=energy_sections,
         downbeat_times=downbeat_times,
-        spectral_flux=_analysis_stub.spectral_flux,
-        novelty_scores=_analysis_stub.novelty_scores,
-        unique_moments=_analysis_stub.unique_moments,
+        spectral_flux=spectral_flux,
+        novelty_scores=novelty_scores,
+        unique_moments=unique_moments,
+        slice_start=round(start, 3),
+        full_duration=round(full_duration, 3),
+        major_moments=major_moments,
     )
 
     # ── Save to disk ─────────────────────────────────────────────────────────

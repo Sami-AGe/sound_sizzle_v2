@@ -171,13 +171,15 @@ async def generate_video(
     denoise_continuation: float = Form(None),  # Denoise for continuation frames (Quality mode)
     style_key: str = Form("none"),  # LoRA style key (e.g. "none", "mha", "ghibli", "cyberpunk_anime")
     clip_length: int = Form(None),   # 10, 20 or 30 seconds
+    clip_start: float = Form(0.0),   # where the clip starts inside the full song (s)
     density: str = Form(None),       # light | standard | dense | max
     interpolation: bool = Form(None),  # fill gaps between generated images (FFmpeg)
 ):
     """
     Runs the complete AudioStory pipeline asynchronously.
 
-    Uploads an audio file (max 30 seconds) and selects a style.
+    Uploads the full audio file plus the selected slice (clip_start, clip_length).
+    The backend analyzes the whole song and cuts the slice from it.
     Returns immediately with a job_id for polling progress via /jobs/{job_id}.
 
     Parameters:
@@ -207,6 +209,10 @@ async def generate_video(
         clip_length = int(float(os.environ.get("CLIP_LENGTH", "30")))
     if clip_length not in VALID_CLIP_LENGTHS:
         raise HTTPException(400, f"clip_length must be one of {list(VALID_CLIP_LENGTHS)}")
+    try:
+        clip_start = max(0.0, float(clip_start if clip_start is not None else 0.0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "clip_start must be a number of seconds")
 
     # Density: light | standard | dense | max
     if density is None:
@@ -254,6 +260,7 @@ async def generate_video(
         "style_key": style,
         "generation_mode": mode or os.environ.get("GENERATION_MODE", "quality"),
         "clip_length": clip_length,
+        "clip_start": clip_start,
         "density": density,
         "interpolation": bool(interpolation),
         "max_frames": max_frames,
@@ -277,6 +284,7 @@ async def generate_video(
                 clip_length=clip_length,
                 density=density,
                 interpolation=bool(interpolation),
+                clip_start=clip_start,
             )
         except Exception as e:
             log_progress(job_id, f"Pipeline failed: {e}", "error")
@@ -296,6 +304,7 @@ async def generate_video(
         "mode": mode or os.environ.get("GENERATION_MODE", "quality"),
         "max_frames": max_frames,
         "clip_length": clip_length,
+        "clip_start": clip_start,
         "density": density,
         "interpolation": bool(interpolation),
     })
@@ -470,6 +479,7 @@ async def test_stage1(
     audio: UploadFile = File(...),
     whisper_model: str = Form("base"),
     clip_length: int = Form(None),
+    clip_start: float = Form(0.0),
 ):
     """Run ONLY Stage 1 (audio analysis) for debugging. Returns the analysis JSON."""
     upload_id = str(uuid.uuid4())[:8]
@@ -487,6 +497,7 @@ async def test_stage1(
             whisper_model_size=whisper_model,
             save_path=os.path.join(TEMP_DIR, f"test_{upload_id}_analysis.json"),
             clip_length=clip_length,
+            clip_start=clip_start,
         )
         return JSONResponse(audio_data.model_dump())
     except Exception as e:
@@ -504,6 +515,7 @@ async def test_stage2(
     mode: str = Form("quality"),
     max_frames: int = Form(None),
     clip_length: int = Form(None),
+    clip_start: float = Form(0.0),
     density: str = Form(None),
 ):
     """Run Stage 1 + Stage 2 (audio analysis + storyboard) for debugging."""
@@ -536,7 +548,8 @@ async def test_stage2(
             raise HTTPException(400, f"density must be one of {list(DENSITY_IMAGES_PER_SECOND.keys())}")
 
         audio_data = analyze_audio(upload_path, whisper_model_size=whisper_model,
-                            save_path=analysis_path, clip_length=clip_length)
+                            save_path=analysis_path, clip_length=clip_length,
+                            clip_start=clip_start)
 
         # Stage 2
         style_info = get_style(style)

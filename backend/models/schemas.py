@@ -41,6 +41,11 @@ class AudioAnalysisResult(BaseModel):
     spectral_flux: Optional[List[float]] = None       # timbral change rate per frame
     novelty_scores: Optional[List[float]] = None       # combined uniqueness score per frame
     unique_moments: Optional[List[dict]] = None       # [{timestamp, energy, brightness, description}]
+    # Whole-song analysis mapped to the selected slice (optional: old saved
+    # analyses without these fields still load)
+    slice_start: float = 0.0                          # slice start in the full song (s)
+    full_duration: Optional[float] = None             # full song length (s)
+    major_moments: Optional[List[float]] = None       # clip-time timestamps of the biggest hits
 
 
 # ─────────────────────────────────────────

@@ -88,13 +88,21 @@ def build_video(
     detected_mood: str = "neutral",
     clip_length: float = None,
     interpolation: bool = False,
+    clip_start: float = 0.0,
 ) -> FinalVideo:
     """
-    Main entry point: renders every frame with beat-synced effects,
+    Main entry point: renders every frame with sparse, beat-synced effects,
     composes them into a video clip, and writes the final MP4.
+
+    Effects fire only at the major audio moments (a few biggest hits in the
+    whole song). Every other frame stays clean.
     """
     output_path = os.path.join(output_dir, job_id, "output.mp4")
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    try:
+        clip_start = max(0.0, float(clip_start or 0.0))
+    except (TypeError, ValueError):
+        clip_start = 0.0
 
     clips = []
     effects_log = set()
@@ -110,6 +118,13 @@ def build_video(
         effects_log.add("frame_interpolation")
         log_progress(job_id, "[Stage 4] Frame interpolation ON (FFmpeg minterpolate, "
                              "inside scenes only)", "info")
+
+    major_times = sorted(float(t) for t in (getattr(audio_data, "major_moments", None) or []))
+    if major_times:
+        log_progress(job_id, "[Stage 4] Major audio moments (effects only here): "
+                     + ", ".join(f"{t:.2f}s" for t in major_times), "info")
+    else:
+        log_progress(job_id, "[Stage 4] No major audio moments found — clean video, no effects", "info")
 
     print(f"[Stage 4] Building video from {total_frames} frames at {TARGET_FPS}fps...")
 
@@ -169,18 +184,18 @@ def build_video(
         if base_frames is None:
             base_frames = [raw_image] * num_frames
 
-        beat_hit = _beat_near(audio_data.beat_times, frame.timestamp)
+        # Major moments that land inside this frame's hold time. Effects fire
+        # here only — not on every frame, not on every beat.
+        hit_indices = []
+        for m in major_times:
+            if frame.timestamp - 0.05 <= m < frame.timestamp + duration:
+                hit_indices.append(max(
+                    0, min(num_frames - 1, int(round((m - frame.timestamp) * TARGET_FPS)))
+                ))
 
         frame_images = []
         for f_idx in range(num_frames):
             current_frame = base_frames[f_idx].copy()
-            progress = (f_idx + 1) / float(num_frames)
-
-            # Slow camera move on every frame — still images never sit frozen.
-            current_frame = apply_camera_motion(
-                current_frame, progress, energy, frame_seed=frame.frame_id,
-            )
-            effects_log.add("camera_motion")
 
             # Scene transition animated over its sub-frames
             if (transition_frames > 0 and previous_scene_last_frame is not None
@@ -191,34 +206,24 @@ def build_video(
                     progress=t_progress,
                 )
 
-            # Beat pulse: small zoom + brightness lift on the first sub-frames
-            if beat_hit and f_idx < 4:
-                decay = 1.0 - (f_idx / 4.0)
-                current_frame = apply_zoom(current_frame, 1.0 + 0.03 * decay)
-                current_frame = apply_brightness(current_frame, 1.0 + 0.06 * decay)
-                effects_log.add("beat_pulse")
+            # Major-moment hit: one short zoom punch + flash + colour split
+            # (about 0.2s), then the frame settles back to the clean image.
+            for hit_idx in hit_indices:
+                age = f_idx - hit_idx
+                if 0 <= age < 6:
+                    decay = 1.0 - (age / 6.0)
+                    current_frame = apply_zoom(current_frame, 1.0 + 0.05 * decay)
+                    current_frame = apply_brightness(current_frame, 1.0 + 0.08 * decay)
+                    if age < 2:
+                        current_frame = apply_flash(current_frame, 0.22 * decay)
+                        current_frame = apply_chroma_split(current_frame, 0.30 * decay)
+                    effects_log.add("major_moment_hit")
+                    break
 
-            # Short flash on a high-energy keyframe
-            if f_idx < 2 and frame.type.value == "KEYFRAME" and energy > 0.45:
-                flash_strength = min(0.35, energy * 0.45)
-                current_frame = apply_flash(current_frame, flash_strength)
-                effects_log.add("beat_flash")
-
-            # Thin red/blue split on an onset — a clean beat accent
-            if is_onset and f_idx < 2 and energy > 0.35:
-                current_frame = apply_chroma_split(current_frame, energy * 0.35)
-                effects_log.add("chroma_split")
-
-            # Colour grading driven by spectral centroid
+            # Static look only: colour tone + light film grain. These do not
+            # move the image, so the shot stays calm between major moments.
             current_frame = apply_color_grade(current_frame, energy, brightness)
             effects_log.add("color_grade")
-
-            # Vignette at low energy
-            if energy < 0.35:
-                current_frame = apply_vignette(current_frame, strength=0.6 - energy)
-                effects_log.add("vignette")
-
-            # Subtle film grain — hides upscale softness and adds texture
             current_frame = apply_film_grain(
                 current_frame, amount=4.0, seed=frame.frame_id * 131 + f_idx,
             )
@@ -245,9 +250,15 @@ def build_video(
             clip_duration = min(30.0, audio_data.duration)
     else:
         clip_duration = min(30.0, audio_data.duration)
-    log_progress(job_id, f"[Stage 4] Loading audio: {audio_path} (clip={clip_duration:.1f}s)", "info")
+    log_progress(job_id,
+        f"[Stage 4] Loading audio: {audio_path} "
+        f"(song {clip_start:.1f}s–{clip_start + clip_duration:.1f}s)", "info")
     try:
-        audio = AudioFileClip(audio_path).subclipped(0, clip_duration)
+        audio_file = AudioFileClip(audio_path)
+        audio_len = float(audio_file.duration)
+        a_start = max(0.0, min(clip_start, max(0.0, audio_len - 0.05)))
+        a_end = min(a_start + clip_duration, audio_len)
+        audio = audio_file.subclipped(a_start, a_end)
         final_video = final_video.with_audio(audio)
         log_progress(job_id, "[Stage 4] Audio attached successfully", "success")
     except Exception as e:

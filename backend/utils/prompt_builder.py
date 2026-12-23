@@ -262,6 +262,10 @@ def build_storyboard_prompt(
     unique_moments_text = _format_unique_moments(unique_moments) if unique_moments else ""
 
     clip_seconds = getattr(frame_plan, "clip_length", None) or audio_data.duration
+    slice_start = float(getattr(audio_data, "slice_start", 0.0) or 0.0)
+    full_duration = float(getattr(audio_data, "full_duration", None) or audio_data.duration)
+    major_moments = [round(float(t), 2) for t in (getattr(audio_data, "major_moments", None) or [])]
+    major_text = ", ".join(f"{t:.2f}s" for t in major_moments) if major_moments else "none detected"
 
     if frame_plan is not None:
         plan_section = f"""
@@ -325,13 +329,18 @@ ONE simple pose per image. A complex or vague prompt produces a bad image.
    is added to every prompt by the system.
 7. Narrative and what_changes are notes for the log. They are not sent to the
    image model, so do not pack extra story detail into them.
+8. The video gets a strong visual effect ONLY at the major audio moments listed
+   below. Do not write effects (flash, zoom, shake) into prompts. Start a new
+   scene at or near a major moment when one fits the story.
 
 ══════════════════════════════════════════════
 AUDIO ANALYSIS
 ══════════════════════════════════════════════
-Duration: {audio_data.duration:.1f}s
-Tempo: {audio_data.tempo:.1f} BPM
+Clip length: {audio_data.duration:.1f}s (clip time 0s–{audio_data.duration:.1f}s)
+Full song: {full_duration:.1f}s; this clip is {slice_start:.1f}s–{slice_start + audio_data.duration:.1f}s of the song
+Tempo: {audio_data.tempo:.1f} BPM (measured on the full song)
 Overall mood: {audio_data.detected_mood}
+Major audio moments in this clip (biggest hits in the whole song): {major_text}
 Tonal brightness: {"bright and energetic" if audio_data.spectral_centroid_mean > 0.5 else "dark and heavy"}
 Lyrics: {(audio_data.transcript or "instrumental")[:100]}
 
@@ -416,6 +425,214 @@ STRUCTURE REQUIREMENTS
 - The scenes array MUST be a top-level required field; frames are nested inside each scene
 - For CONTINUATION frames in Quality mode include modifier_prompt and strength (0.40-0.75)
 - For all frames in Fast mode include full_prompt (short: "same place, same shot, one small change")
+
+Return ONLY valid JSON. Do not include any text before or after the JSON.
+"""
+
+
+def build_alloc_outline_prompt(
+    audio_data: AudioAnalysisResult,
+    anchor: dict,
+    style_name: str,
+    style_description: str,
+    style_trigger_word: str,
+    generation_mode: str,
+    candidates: list,
+    budget: int,
+) -> str:
+    """Prompt for the "alloc" density (dynamic frame allocation).
+
+    The LLM writes a scene outline only: one action per scene, a short list of
+    action states and an importance score. CODE then decides how many images
+    each kept scene gets and drops weak scenes if the budget is too small.
+    """
+    significant_beats = filter_significant_beats(
+        audio_data.beat_times, audio_data.rms_values,
+        audio_data.rms_timestamps, audio_data.onset_times,
+    )
+    energy_sections = _format_energy_sections(audio_data.energy_sections)
+    energy_hint = derive_energy_visual_hint(audio_data)
+    arc_hints = derive_arc_hints(audio_data)
+    lyric_symbols = extract_lyric_symbols(audio_data.transcript)
+    unique_moments_text = _format_unique_moments(
+        audio_data.unique_moments if audio_data.unique_moments else []
+    )
+    slice_start = float(getattr(audio_data, "slice_start", 0.0) or 0.0)
+    full_duration = float(getattr(audio_data, "full_duration", None) or audio_data.duration)
+    major_moments = [round(float(t), 2) for t in (getattr(audio_data, "major_moments", None) or [])]
+    major_text = ", ".join(f"{t:.2f}s" for t in major_moments) if major_moments else "none detected"
+
+    scene_lines = []
+    for c in candidates:
+        scene_lines.append(
+            f"Scene {c['scene_id']} | {c['start_time']:.2f}s-{c['end_time']:.2f}s "
+            f"({c['end_time'] - c['start_time']:.2f}s long)"
+        )
+    scene_list = "\n".join(scene_lines)
+
+    return f"""
+You are creating a storyboard OUTLINE for a {audio_data.duration:.0f}-second {style_name} music video.
+The video uses DYNAMIC FRAME ALLOCATION: a small image model draws every
+still image, and the director spends the {budget} available images on the
+scenes that need motion. You do NOT choose the number of images per scene.
+You describe each scene, its ONE action, the action states and how important
+the scene is. Code does the rest.
+
+══════════════════════════════════════════════
+LOCKED CHARACTER ANCHOR (added to every image by the system)
+══════════════════════════════════════════════
+Character: {anchor["full_anchor_text"]}
+Style anchor: {anchor["style_anchor"]}
+One character only. The character is in every frame. Do not write hair, eyes
+or clothing in prompts; the system adds the anchor automatically.
+
+══════════════════════════════════════════════
+SIMPLICITY RULES — MOST IMPORTANT
+══════════════════════════════════════════════
+The image model is small (SD 1.5). It draws ONE character, ONE place and ONE
+simple pose per image.
+1. ONE location per scene. Same light and outfit across the scene.
+2. ONE action per scene (or no action: "still"). No scene has two actions.
+3. keyframe_prompt: 8-20 words, concrete visual words only (place, shot, pose,
+   light). No story words, no metaphors, no emotions.
+4. Each action state is 2-6 words and describes a FINAL STILL STATE, not an
+   action in progress. Good: "eyes closed", "arm raised halfway", "left arm high".
+   Bad: "blinking", "raises arm slowly", "dramatic energy".
+5. Every state keeps the same place, shot, angle and light as the keyframe.
+   Only the body or face changes.
+6. ONE character only. No crowds, no second person, no background people.
+7. Effects (flash, zoom) happen only at major audio moments. Never write them
+   into prompts.
+
+══════════════════════════════════════════════
+ACTION TYPES AND ACTION STATES
+══════════════════════════════════════════════
+Pick ONE action_type for each scene from this list:
+  still      — no body change. action_states = []  (director gives 1 image)
+  blink      — eye blink. 1-2 states, e.g. ["eyes half closed", "eyes closed"]
+  nod, smile, look, eyes — 1-2 states
+  head_turn  — 1-2 states, e.g. ["head turned left"]
+  arm_raise, hand, gesture, reach, point, wave — 2-4 states, e.g.
+               ["arm at waist", "arm raised halfway", "arm raised high"]
+  step       — 2-3 states, e.g. ["left foot forward"]
+  turn, walk, run, dance, sit, fall, jump — 3-5 states, e.g.
+               ["body half turned", "back to camera"]
+A scene gets at most (number of states + 1) images: 1 keyframe plus 1 image
+per state. Write the states in time order. The director may drop the whole
+scene if the image budget is tight, so a scene never gets half an action.
+Give fewer states to scenes that only need a small change, and more states to
+the important action scenes so their movement looks smooth.
+
+══════════════════════════════════════════════
+IMPORTANCE AND DROPPING
+══════════════════════════════════════════════
+importance: 1-5 for each scene. 5 = the emotional peak or the scene the story
+needs; 1 = optional filler. If the image budget is too small, the director
+drops the lowest-importance scenes first and gives their time to the kept
+scenes. So give a LOW importance to any shot that is not needed to tell the
+story, and NEVER make every scene a 5.
+
+══════════════════════════════════════════════
+AUDIO ANALYSIS
+══════════════════════════════════════════════
+Clip length: {audio_data.duration:.1f}s (clip time 0s-{audio_data.duration:.1f}s)
+Full song: {full_duration:.1f}s; this clip is {slice_start:.1f}s-{slice_start + audio_data.duration:.1f}s of the song
+Tempo: {audio_data.tempo:.1f} BPM (measured on the full song)
+Overall mood: {audio_data.detected_mood}
+Major audio moments in this clip (biggest hits in the whole song): {major_text}
+Lyrics: {(audio_data.transcript or "instrumental")[:100]}
+
+Energy sections:
+{energy_sections}
+
+Major onsets (drops/hits) at: {[round(t, 2) for t in audio_data.onset_times[:8]]}
+
+══════════════════════════════════════════════
+UNIQUE MOMENTS (keyframe candidates)
+══════════════════════════════════════════════
+{unique_moments_text}
+
+══════════════════════════════════════════════
+AUDIO -> VISUAL TRANSLATION RULES
+══════════════════════════════════════════════
+{energy_hint}
+
+CAMERA & FRAMING — be specific:
+- Shot: extreme close-up (one feature, e.g. eyes), close-up (face), medium shot
+  (waist up), wide shot (full body + place)
+- Angle: eye level, low angle, high angle, over-the-shoulder
+- Orientation: facing camera, profile left, three-quarter view, back to camera
+- Movement: character turning left, raising arm, stepping forward, nodding
+
+LIGHTING — be specific: single key light from upper left, soft diffused light,
+harsh rim light from behind, dappled sunlight, neon glow from the right.
+
+TRANSITION (scene change): high energy onset -> glitch_cut; beat change ->
+hard_cut; low energy change -> dissolve; major drop -> flash_cut.
+
+Color rules by mood:
+- intense_aggressive / dark_powerful -> deep reds, blacks, harsh contrasts
+- energetic_euphoric / uplifting_heroic -> warm golds, whites, saturated colors
+- melancholic_lonely / peaceful_dreamy -> desaturated blues, purples, soft fog
+- chaotic_anxious -> mixed complementary colors, harsh shadows, broken light
+- neutral_cinematic -> cool neutrals, single key light, film contrast
+
+Lyric symbolism:
+{lyric_symbols}
+
+══════════════════════════════════════════════
+EMOTIONAL ARC (map scenes to this)
+══════════════════════════════════════════════
+{arc_hints}
+
+══════════════════════════════════════════════
+CANDIDATE SCENES — FIXED, DO NOT CHANGE
+══════════════════════════════════════════════
+The director already chose these scene slots and their times. Use exactly
+these scene ids, start_time and end_time. Do NOT add, remove or retime scenes.
+The director may drop some scenes later.
+
+{scene_list}
+
+══════════════════════════════════════════════
+REQUIRED JSON OUTPUT SCHEMA (follow EXACTLY)
+══════════════════════════════════════════════
+Return ONLY valid JSON. Every field below MUST be present in every scene.
+
+{{
+  "main_story": "2-3 sentence overall narrative summary",
+  "scenes": [
+    {{
+      "scene_id": 1,
+      "start_time": 0.0,
+      "end_time": 3.4,
+      "narrative": "what happens in this scene",
+      "setting": "physical location / environment",
+      "mood": "emotional tone",
+      "color_palette": "color description",
+      "transition_from_previous": "dissolve",
+      "shot": "extreme close-up, eye level",
+      "subject_pose": "2-5 words pose at the start of the scene",
+      "lighting": "2-5 words",
+      "keyframe_prompt": "place, shot, pose, light (8-20 words)",
+      "action_type": "blink",
+      "importance": 4,
+      "action_states": ["eyes half closed", "eyes closed"]
+    }}
+  ]
+}}
+
+══════════════════════════════════════════════
+STRUCTURE REQUIREMENTS
+══════════════════════════════════════════════
+- Exactly {len(candidates)} scenes, with the exact scene_id, start_time and end_time from the list above
+- transition_from_previous must be one of: hard_cut, dissolve, flash_cut, glitch_cut
+- action_type must be one of the action types listed above
+- action_states must be [] for a still scene, and 1-5 short states for an action scene
+- importance must be an integer from 1 to 5
+- keyframe_prompt must be 8-20 words and must NOT include hair, eyes or clothing
+- Generation mode: "{generation_mode}" (do not add it to the JSON; it is set by code)
+- Use "{anchor['style_anchor']}" only as a style reference; do not copy it into prompts
 
 Return ONLY valid JSON. Do not include any text before or after the JSON.
 """

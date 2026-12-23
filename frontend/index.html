@@ -1127,6 +1127,7 @@
         <button type="button" class="pick-btn density-btn selected" data-density="standard" onclick="setDensity('standard')">Standard<small>1 img/s</small></button>
         <button type="button" class="pick-btn density-btn" data-density="dense" onclick="setDensity('dense')">Dense<small>2 img/s</small></button>
         <button type="button" class="pick-btn density-btn" data-density="max" onclick="setDensity('max')">Max<small>5 img/s</small></button>
+        <button type="button" class="pick-btn density-btn" data-density="alloc" onclick="setDensity('alloc')">Dynamic<small>director allocates</small></button>
         <span class="picker-note" id="budgetNote">30s × 1 img/s ≈ 30 generated images. Higher density needs a more capable PC.</span>
       </div>
 
@@ -1301,9 +1302,9 @@ let selectedFile     = null;
 let croppedBlob      = null;   // Set when slicer is used
 let generationMode   = 'quality';   // Quality mode is the primary workflow
 let clipLength       = 30;     // 10 | 20 | 30 seconds
-let density          = 'standard'; // light | standard | dense | max
+let density          = 'standard'; // light | standard | dense | max | alloc (dynamic frame allocation)
 let interpolation    = true;   // FFmpeg interpolation inside scenes
-const DENSITY_IPS    = { light: 0.5, standard: 1, dense: 2, max: 5 };
+const DENSITY_IPS    = { light: 0.5, standard: 1, dense: 2, max: 5, alloc: 2 };
 let _shownThumbs     = 0;
 let selectedModelKey = null;   // ComfyUI checkpoint model key
 let currentModelInfo = null;   // Cached for applyModelDefaults()
@@ -1783,7 +1784,8 @@ function setDensity(d) {
   document.querySelectorAll('.density-btn').forEach(b =>
     b.classList.toggle('selected', b.dataset.density === density));
   updateBudgetNote();
-  log(`Density: ${density} (${DENSITY_IPS[density]} img/s)`, 'info');
+  if (density === 'alloc') log(`Density: dynamic allocation (budget up to ${DENSITY_IPS[density]} img/s)`, 'info');
+  else log(`Density: ${density} (${DENSITY_IPS[density]} img/s)`, 'info');
 }
 
 function setInterpolation(on) {
@@ -1795,6 +1797,10 @@ function updateBudgetNote() {
   const el = document.getElementById('budgetNote');
   if (!el) return;
   const n = Math.max(2, Math.round(clipLength * DENSITY_IPS[density]));
+  if (density === 'alloc') {
+    el.textContent = `Dynamic allocation: director spends up to ${n} images — still shots 1 image, action shots (blink, arm raise) more, weak scenes may be dropped.`;
+    return;
+  }
   el.textContent = `${clipLength}s × ${DENSITY_IPS[density]} img/s ≈ ${n} generated images. Higher density needs a more capable PC.`;
 }
 
@@ -1895,27 +1901,19 @@ async function generateVideo() {
   clearConsole();
   lastLogCount = 0;
 
-  // Crop audio if slicer is active
-  let audioToSend = selectedFile;
+  // Send the whole song plus the slice start. The backend analyzes the whole
+  // song (tempo, beats, major moments) and cuts the selected slice from it.
+  const sliceStart = slicer ? slicer.getStart() : 0;
   if (slicer) {
-    log(`Cropping audio: ${fmt(slicer.getStart())} → ${fmt(slicer.getStart() + clipLength)}…`, 'info');
-    try {
-      croppedBlob = await cropAudio(selectedFile, slicer.getStart(), clipLength);
-      audioToSend = new File([croppedBlob], 'clip.wav', { type: 'audio/wav' });
-      log('Audio cropped successfully.', 'success');
-    } catch (e) {
-      showError('Audio crop failed', e.message);
-      document.getElementById('progressPanel').style.display = 'none';
-      document.getElementById('generateBtn').disabled = false;
-      return;
-    }
+    log(`Slice selected: ${fmt(sliceStart)} → ${fmt(sliceStart + clipLength)} of the song — the whole song will be analyzed`, 'info');
   }
 
   const fd = new FormData();
-  fd.append('audio',    audioToSend);
+  fd.append('audio',    selectedFile);
   fd.append('style',    selectedStyle);
   fd.append('mode',     generationMode);
   fd.append('clip_length', clipLength);
+  fd.append('clip_start', sliceStart.toFixed(2));
   fd.append('density',  density);
   fd.append('interpolation', interpolation ? 'true' : 'false');
   // Only send settings the user actually touched — the backend then uses
@@ -2248,6 +2246,7 @@ async function testStage2() {
   fd.append('mode', generationMode);
   fd.append('whisper_model', 'base');
   fd.append('clip_length', clipLength);
+  fd.append('clip_start', (slicer ? slicer.getStart() : 0).toFixed(2));
   fd.append('density', density);
   log(`Testing Stage 2 — mode=${generationMode}, clip=${clipLength}s, density=${density}…`, 'info');
 

@@ -18,7 +18,7 @@ the planned slot (id, type, timestamp, scene, hold duration).
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 
 # Density → generated images per second of clip.
@@ -29,8 +29,38 @@ DENSITY_IMAGES_PER_SECOND: Dict[str, float] = {
     "standard": 1.0,
     "dense": 2.0,
     "max": 5.0,
+    # Dynamic frame allocation: this value is the budget CEILING. The director
+    # gives still scenes 1 image and action scenes more, and may drop weak
+    # scenes. The real image count can be lower than the ceiling.
+    "alloc": 2.0,
 }
 DEFAULT_DENSITY = "standard"
+
+# ── Dynamic frame allocation ("alloc" density) ────────────────────────────
+ALLOC_SECONDS_PER_SCENE = 3.0   # candidate scenes before the director drops any
+MIN_HOLD_SECONDS = 0.20         # two generated images cannot be closer than this
+
+# What each action needs. min/max = generated images for the whole scene
+# (keyframe + continuation states). strength = img2img strength for each step.
+ACTION_PROFILES: Dict[str, Dict[str, Any]] = {
+    "still":  {"min": 1, "max": 1, "strength": None},
+    "small":  {"min": 2, "max": 3, "strength": 0.45},  # blink, nod, look
+    "medium": {"min": 3, "max": 6, "strength": 0.55},  # arm raise, step, turn
+    "large":  {"min": 4, "max": 8, "strength": 0.62},  # walk, turn, dance
+}
+
+ACTION_TYPE_TO_PROFILE: Dict[str, str] = {
+    "still": "still", "static": "still", "hold": "still", "none": "still",
+    "blink": "small", "eyes": "small", "nod": "small", "smile": "small",
+    "frown": "small", "look": "small", "head_tilt": "small", "breathe": "small",
+    "head_turn": "medium", "arm_raise": "medium", "hand": "medium",
+    "gesture": "medium", "step": "medium", "reach": "medium", "wave": "medium",
+    "point": "medium", "stand_up": "medium", "open_door": "medium",
+    "walk": "large", "run": "large", "turn": "large", "dance": "large",
+    "sit": "large", "fall": "large", "jump": "large", "spin": "large",
+}
+
+_ACTION_WEIGHT = {"still": 0, "small": 1, "medium": 2, "large": 3}
 
 VALID_CLIP_LENGTHS = (10, 20, 30)
 DEFAULT_CLIP_LENGTH = 30
@@ -57,6 +87,11 @@ class PlannedScene:
     end_time: float
     keyframe_timestamp: float
     frame_ids: List[int] = field(default_factory=list)
+    # Set only in "alloc" mode (dynamic frame allocation)
+    action_type: Optional[str] = None
+    profile: Optional[str] = None
+    strength: Optional[float] = None
+    importance: Optional[int] = None
 
 
 @dataclass
@@ -75,9 +110,13 @@ class FramePlan:
         """Human-readable plan sent to the LLM. The LLM must fill every slot."""
         lines = []
         for scene in self.scenes:
+            action = ""
+            if scene.profile:
+                action = (f" | action={scene.action_type} ({scene.profile}, "
+                          f"{len(scene.frame_ids)} frame(s))")
             lines.append(
                 f"Scene {scene.scene_id} | {scene.start_time:.2f}s-{scene.end_time:.2f}s "
-                f"| KEYFRAME at {scene.keyframe_timestamp:.2f}s"
+                f"| KEYFRAME at {scene.keyframe_timestamp:.2f}s{action}"
             )
             for pf in self.frames_for_scene(scene.scene_id):
                 lines.append(
@@ -111,6 +150,157 @@ def normalize_clip_length(clip_length: Any, audio_duration: Optional[float] = No
 def target_image_count(clip_length: float, density: str) -> int:
     ips = DENSITY_IMAGES_PER_SECOND[normalize_density(density)]
     return max(2, int(round(clip_length * ips)))
+
+
+def action_profile(action_type: Optional[str], n_states: int) -> Tuple[str, int]:
+    """Maps an action label to a profile and a maximum image count."""
+    key = str(action_type or "still").strip().lower().replace(" ", "_").replace("-", "_")
+    profile = ACTION_TYPE_TO_PROFILE.get(key)
+    if profile is None:
+        # Unknown label: trust the number of states the LLM wrote.
+        profile = "medium" if int(n_states or 0) >= 2 else "small"
+    max_by_states = max(1, int(n_states or 0) + 1)
+    max_frames = min(max_by_states, int(ACTION_PROFILES[profile]["max"]))
+    if profile != "still" and max_frames < 2:
+        max_frames = 2
+    return profile, max(1, max_frames)
+
+
+def alloc_scene_count(clip_length: float, total_images: int) -> int:
+    """Candidate scene count for alloc mode (the director may drop some)."""
+    target = max(1, int(math.ceil(float(clip_length) / ALLOC_SECONDS_PER_SCENE)))
+    max_by_gap = max(1, int(float(clip_length) // MIN_SCENE_SECONDS))
+    return max(1, min(target, max(1, int(total_images)), max_by_gap, 8))
+
+
+def allocate_dynamic_frames(specs: List[Dict[str, Any]], budget: int) -> List[Dict[str, Any]]:
+    """Director frame allocation for the "alloc" density.
+
+    specs: candidate scenes with scene_id, start_time, end_time, action_type,
+           importance (1-5) and n_states (continuation states written by the LLM).
+    budget: maximum number of generated images for the whole clip.
+
+    Each scene asks for what its action needs: 1 keyframe + 1 image per action
+    state (a still scene asks for 1, a blink 2-3, an arm raise 3-6, a walk
+    4-8). If the budget cannot pay every scene, the lowest-priority scenes are
+    dropped and their time joins the previous kept scene. The real total can
+    be lower than the budget (unused budget is not spent).
+
+    Returns kept scenes in time order (scene_id, start_time, end_time,
+    action_type, profile, frames, strength, importance). Dropped scenes are
+    simply absent from the result.
+    """
+    budget = max(1, int(budget))
+    work: List[Dict[str, Any]] = []
+    for s in sorted(specs, key=lambda x: float(x["start_time"])):
+        n_states = max(0, int(s.get("n_states") or 0))
+        action_type = str(s.get("action_type") or "still").strip().lower()
+        profile, max_frames = action_profile(action_type, n_states)
+        start = float(s["start_time"])
+        end = float(s["end_time"])
+        seg = max(0.1, end - start)
+        cap_by_time = max(1, int(math.floor(seg / MIN_HOLD_SECONDS)))
+        minimum = int(ACTION_PROFILES[profile]["min"])
+        cap = max(minimum, min(max_frames, cap_by_time))
+        asked = min(cap, max(minimum, n_states + 1))
+        if asked > cap:
+            asked = cap
+        try:
+            importance = int(s.get("importance") or 3)
+        except (TypeError, ValueError):
+            importance = 3
+        work.append({
+            "scene_id": s["scene_id"],
+            "start_time": start,
+            "end_time": end,
+            "action_type": action_type,
+            "profile": profile,
+            "strength": ACTION_PROFILES[profile]["strength"],
+            "importance": max(1, min(5, importance)),
+            "frames": asked,
+        })
+    if not work:
+        return []
+
+    # Drop the least important scenes while the rest cannot be paid.
+    def drop_key(x: Dict[str, Any]):
+        return (x["importance"], _ACTION_WEIGHT.get(x["profile"], 0),
+                -x["frames"], -x["start_time"])
+
+    while len(work) > 1 and sum(x["frames"] for x in work) > budget:
+        work.remove(min(work, key=drop_key))
+    if len(work) == 1 and work[0]["frames"] > budget:
+        work[0]["frames"] = max(1, budget)
+
+    # Dropped time joins the previous kept scene; the first kept scene opens
+    # the clip and the last one ends it.
+    clip_end = max(float(s["end_time"]) for s in specs)
+    work[0]["start_time"] = 0.0
+    for i in range(len(work) - 1):
+        work[i]["end_time"] = work[i + 1]["start_time"]
+    work[-1]["end_time"] = clip_end
+    return work
+
+
+def build_alloc_plan(audio_data, clip_length: Any, allocation: List[Dict[str, Any]]) -> FramePlan:
+    """Turns the director's dynamic allocation into timestamps and holds."""
+    duration = normalize_clip_length(clip_length, getattr(audio_data, "duration", None))
+    events = _event_times(audio_data)
+    snap_events = sorted(set(events["beats"] + events["onsets"] + events["downbeats"]))
+
+    plan_frames: List[PlannedFrame] = []
+    plan_scenes: List[PlannedScene] = []
+    frame_id = 0
+    for s_idx, item in enumerate(allocation):
+        scene_id = s_idx + 1
+        start = float(item["start_time"])
+        end = float(item["end_time"])
+        n_frames = max(1, int(item["frames"]))
+        spacing = (end - start) / n_frames
+        snap_window = min(0.16, spacing * 0.30)
+        times = [start]
+        prev_t = start
+        for j in range(1, n_frames):
+            t = start + spacing * j
+            t = _snap_continuation(t, prev_t, end, snap_events, snap_window)
+            t = max(prev_t + 0.05, min(t, end - 0.02))
+            times.append(round(t, 3))
+            prev_t = times[-1]
+
+        scene_frame_ids = []
+        for j, t in enumerate(times):
+            frame_id += 1
+            hold = (times[j + 1] if j + 1 < len(times) else end) - t
+            hold = max(0.01, round(hold, 3))
+            plan_frames.append(PlannedFrame(
+                frame_id=frame_id,
+                scene_id=scene_id,
+                timestamp=round(t, 3),
+                type="KEYFRAME" if j == 0 else "CONTINUATION",
+                hold_duration=hold,
+            ))
+            scene_frame_ids.append(frame_id)
+
+        plan_scenes.append(PlannedScene(
+            scene_id=scene_id,
+            start_time=round(start, 3),
+            end_time=round(end, 3),
+            keyframe_timestamp=round(start, 3),
+            frame_ids=scene_frame_ids,
+            action_type=item.get("action_type"),
+            profile=item.get("profile"),
+            strength=item.get("strength"),
+            importance=item.get("importance"),
+        ))
+
+    return FramePlan(
+        clip_length=duration,
+        density="alloc",
+        images_per_second=DENSITY_IMAGES_PER_SECOND["alloc"],
+        total_images=frame_id,
+        frames=plan_frames,
+        scenes=plan_scenes,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -194,6 +384,12 @@ def _moment_score(audio_data, events: Dict[str, List[float]], t: float) -> float
     beat_bonus = 1.0 if (beat_d is not None and beat_d <= 0.12) else 0.0
     moment_bonus = 1.0 if (moment_d is not None and moment_d <= 0.25) else 0.0
 
+    # Major moments (the few biggest hits in the whole song) are the best
+    # places for a new scene: cuts land on the real drops.
+    major_times = [float(x) for x in (getattr(audio_data, "major_moments", None) or [])]
+    major_d = _min_dist(major_times, t)
+    major_bonus = 1.0 if (major_d is not None and major_d <= 0.25) else 0.0
+
     novelty = _novelty_at(audio_data, t)
     return (
         0.22 * energy
@@ -203,6 +399,7 @@ def _moment_score(audio_data, events: Dict[str, List[float]], t: float) -> float
         + 0.10 * moment_bonus
         + 0.05 * beat_bonus
         + 0.03 * novelty
+        + 0.22 * major_bonus
     )
 
 
