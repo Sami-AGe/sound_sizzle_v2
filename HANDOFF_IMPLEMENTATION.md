@@ -3,11 +3,12 @@
 Date: 2026-12-23
 Base: GitHub `main` commit `628f0e2` (v38, old repo `Sami-AGe/sound_sizzle_fyp`).
 
-**Status update (end of session):** all v39 changes are committed (`8e23db5` plus a follow-up
-verification/fix commit) and pushed to the new repository
+**Status update (end of session):** all v39 changes are committed and pushed to the new repository
 **https://github.com/Sami-AGe/sound_sizzle_v2** (branch `main`, local remote `v2`).
+Commits: `8e23db5` (director, resume, UI), `12731d0` (MoviePy 2 + FFmpeg fallback + docs),
+`d7c8a3d` (quality keyframe fixes), `8acc74b` (short prompts for the CLIP budget).
 The old repository `sound_sizzle_fyp` was not changed.
-See the "Checks" section at the bottom for what was verified after this handoff was written.
+See the "Checks" section and the last section for what was verified after this handoff was written.
 
 ## Scope (agreed)
 
@@ -217,14 +218,65 @@ Deferred (not started, by decision): loop mode, better audio analysis (Demucs + 
 6. Frontend request names checked by grep: `/generate` sends `clip_length`, `density`, `interpolation`;
    thumbnails use `/jobs/{id}/frames/{n}`; `/jobs` and `/jobs/{id}/resume` are called as the backend expects.
 
+## Follow-up fixes after the first real user job (commits `d7c8a3d`, `8acc74b`)
+
+User job `c8bb91cc`: 10 s, standard density (1 img/s), quality mode, MeinaMix, 512×512, 17 steps,
+dpmmpp_2m + karras, no denoise sent. 10 frames, 3 scenes, 897 s total (about 73 s per frame).
+
+What was correct:
+- Director timeline: 3 scenes, 10 frames, times 0.00 → 9.17 s, holds sum to 10.0 s, one KEYFRAME per scene.
+- Scene transitions: dissolve, hard_cut, flash_cut. Interpolation on. Stage 4 applied flash, glitch, zoom,
+  colour grade and vignette.
+
+What was wrong and the cause:
+1. **Only close-up faces, no wide or medium shots.** Stage 3 keyframe prompt used `full_prompt` only,
+   not `camera_angle` or `subject_pose`.
+2. **Character changed in every scene** (green hair girl, purple-eyed girl with a bird, black hair girl).
+   The UI fills 0.55 from model settings but only sends denoise when the user edits it. The backend then
+   used hard-coded `KEYFRAME_DENOISE_DEFAULT = 0.82`. In ComfyUI img2img, strength maps to KSampler
+   denoise. At 0.82 the reference gives little identity.
+3. **White round background.** The reference prompt had no background text, so the model drew a white
+   portrait; img2img kept that layout.
+4. **Prompts too long for CLIP.** SD1.5/MeinaMix reads at most 75 tokens. Frame 1 prompt: 56 words,
+   about 75+ tokens, style tags repeated, conflicting colours ("vibrant colors" + "desaturated blues").
+
+Changes:
+- `backend/stages/stage3_images.py`
+  - `_resolve_generation_params()`: when the UI sends no denoise / denoise_continuation, use the model
+    registry's `optimal_denoise` / `optimal_denoise_continuation` (MeinaMix 0.55 / 0.70).
+  - `KEYFRAME_DENOISE_DEFAULT` 0.82 → 0.65 (fallback for unknown checkpoints only).
+  - `NEGATIVE_PROMPT`: added `white background, blank background, circular frame, border, picture frame`.
+  - New `PROMPT_WORD_BUDGET = 55`, `_split_tags()`, `_trim_to_budget()`, `_compact_prompt()`.
+    Order: lead tags (shot and pose), anchor, scene text, tail tags (style, palette). Duplicate tags are
+    removed. Budget is a hard word cap (about 70 CLIP tokens).
+  - Quality keyframe: `lead_tags = [camera_angle, subject_pose]`, tail = style trigger, palette,
+    "illustration". Quality continuation: anchor + modifier + palette + style trigger. Fast mode: trigger +
+    resolved prompt + anchor. Console prints `[Stage 3] Keyframe prompt (N words): ...`.
+    `prompt_used` in the frameset stores the compact prompt that was sent.
+- `backend/stages/stage2_storyboard.py`
+  - `generate_character_anchor()` reference prompt: "full body, neutral standing pose, centered, facing
+    forward, plain dark gray studio background, {full_anchor_text}, {trigger} style, illustration".
+
+Checks (fake ComfyUI client, no real ComfyUI in sandbox):
+- `_resolve_generation_params({"model": "meinamix"})` → 0.55 / 0.70; an explicit denoise 0.4 is kept.
+- Quality keyframe prompt starts with shot and pose, contains the anchor, is at most 55 words;
+  keyframe strength 0.55; continuation strength from the storyboard (0.6 in the test).
+- Compacted frame 1 prompt of job `c8bb91cc` → 55 words, anchor kept, repeats removed.
+- `py_compile` on the edited files passed.
+- Not checked: real ComfyUI image look after the change.
+
+Known limit: img2img only still drifts in identity over a chain. The next real step for a fixed character
+is an IP-Adapter or a character LoRA.
+
 ## Remaining Work for Next Model
 
 1. Open the frontend in a browser and test: clip length switch (including slicer window), all 4 density
    buttons, interpolation toggle, upload/generate flow, thumbnail strip, ETA, interrupted/resume panel,
    jobs list open/resume.
-2. Run one real job with ComfyUI + Gemini + Groq keys.
+2. Run one real job with ComfyUI + Gemini + Groq keys with the new short prompts and check the images.
 3. Check memory use for a full 30 s maximal-density job. If needed, write each frame's clip to a segment file
    and concatenate, instead of holding all clips in memory.
 4. Optional: remove the unused old `_enforce_frame_distribution` / `_rebalance_frame_timestamps` functions
    in `stage2_storyboard.py`.
 5. Deferred features by decision: loop mode, better audio analysis (Demucs + All-In-One).
+6. Character identity: add an IP-Adapter or a character LoRA if img2img still changes the face.

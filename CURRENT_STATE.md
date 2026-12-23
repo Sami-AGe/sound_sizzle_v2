@@ -78,9 +78,39 @@ Detailed change list: `HANDOFF_IMPLEMENTATION.md`.
 - **Stage 4**: MoviePy 2 API (`image_transform`), animated transitions over their duration, safe mood grade when
   the mood has no grade, temp audio inside the job folder.
 
+### Follow-up fixes after the first real 10 s job (c8bb91cc) — commits `d7c8a3d`, `8acc74b`
+The user ran a real 10 s, 1 img/s (standard), quality-mode job. Director plan, order, timestamps, holds,
+transitions and Stage 4 effects were correct. The images were wrong (3 different characters, only
+close-up faces, white round background). Fixes:
+- **Keyframe camera and pose were dropped.** Stage 3 built the keyframe prompt from `full_prompt` only;
+  `camera_angle` and `subject_pose` from the storyboard never reached ComfyUI. Storyboard asked for wide
+  and medium shots; all images were close-up portraits. Now both fields are added first in the prompt
+  (`_compact_prompt` in `backend/stages/stage3_images.py`).
+- **Keyframe denoise ignored the model settings.** `job.json` had no denoise (UI sends it only when the
+  user changes it), so the hard-coded `KEYFRAME_DENOISE_DEFAULT = 0.82` was used. At 0.82 img2img rebuilds
+  from noise and loses the face. `_resolve_generation_params()` now uses the model registry values
+  (MeinaMix: keyframe 0.55, continuation 0.70) when the UI sends none. Fallback default lowered to 0.65.
+- **White round background.** The reference prompt had no background text. Now asks for
+  "full body, neutral standing pose, centered, facing forward, plain dark gray studio background"
+  (`backend/stages/stage2_storyboard.py`). Negative prompt now bans white/blank background, circular
+  frame, border, picture frame.
+- **Prompts were at the CLIP limit.** SD1.5/MeinaMix (CLIP) reads at most 75 tokens; the frame 1 prompt
+  was 56 words (about 75+ tokens) with repeated style tags ("ghibli style, painterly, soft" twice) and
+  conflicting colors ("vibrant colors" + "desaturated blues"). New `_compact_prompt()` in Stage 3:
+  - drops duplicate tags,
+  - order: shot and pose, character anchor, scene and light, style, palette,
+  - hard budget `PROMPT_WORD_BUDGET = 55` words,
+  - used by quality keyframes, quality continuations and fast mode,
+  - server console prints the word count for each prompt.
+  The long storyboard text stays in the JSON.
+- Checked with a fake ComfyUI client: keyframe prompt starts with "wide shot, eye level, standing,
+  three-quarter view", contains the character anchor, keyframe strength 0.55, continuation strength from
+  the storyboard, prompt 55 words or less; `py_compile` passed. Real ComfyUI output is not checked yet.
+
 ### Deferred
 - Loop mode (not built).
 - Better audio analysis with Demucs + All-In-One (not built).
+- Character identity: img2img alone still drifts. Next real step is an IP-Adapter or a character LoRA.
 
 ### Verified in sandbox (2026-12-23)
 - `main.py` imports, all routes registered, `/config` output correct (with librosa/whisper/groq stubbed).

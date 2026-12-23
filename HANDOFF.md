@@ -1,10 +1,13 @@
 # AudioStory — AI Handoff (Updated 2026-09-19 v2)
 
-> **⚠️ v39 note (2026-12-23):** This file is historical context and describes an old version.
+> **⚠️ v39 note (2026-12-23, latest commit `8acc74b`):** This file is historical context and describes an old version.
 > For the current state read `CURRENT_STATE.md` (v39 section at the top) and `HANDOFF_IMPLEMENTATION.md`.
 > v39 changes (director timeline, clip length 10/20/30, density budget, FFmpeg interpolation,
 > resumable jobs, new UI) are in a separate repository: https://github.com/Sami-AGe/sound_sizzle_v2
 > The old repository `sound_sizzle_fyp` stays at v38 (commit `628f0e2`).
+> Latest fixes after the first real 10 s job: keyframe prompts now include camera and pose and are cut to
+> 55 words for the CLIP limit; keyframe denoise uses the model setting (MeinaMix 0.55); the reference
+> prompt asks for a plain dark gray background. See the last section of `HANDOFF_IMPLEMENTATION.md`.
 
 > **What changed in this version (v2):**
 > - Dual-mode generation system added: **Fast** (text2img only) + **Quality** (img2img)
