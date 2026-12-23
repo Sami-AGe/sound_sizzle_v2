@@ -133,8 +133,9 @@ Generate a character for this video. Return ONLY this JSON (keep all field value
             )
             style_anchor = f"{style_trigger_word}, {style_name} style, vibrant colors, illustration"
             reference_prompt = (
-                f"neutral standing pose, {full_anchor_text}, "
-                f"facing forward, {style_trigger_word} style, illustration"
+                f"full body, neutral standing pose, centered, facing forward, "
+                f"plain dark gray studio background, {full_anchor_text}, "
+                f"{style_trigger_word} style, illustration"
             )
 
             anchor["full_anchor_text"] = full_anchor_text

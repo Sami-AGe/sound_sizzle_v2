@@ -72,10 +72,11 @@ IMAGE_HEIGHT = 768
 GEN_STEPS = 20
 GUIDANCE_SCALE = 7.5
 
-# Quality-mode denoise defaults (applied when neither the UI nor the
-# storyboard supplies a value). Keyframes are img2img from the reference
-# image — 0.82 lets the new scene form while identity persists.
-KEYFRAME_DENOISE_DEFAULT = 0.82
+# Quality-mode denoise defaults (applied when neither the UI nor the model
+# registry supplies a value). Keyframes are img2img from the reference image.
+# Values above ~0.70 rebuild the image from noise and lose the character
+# (job c8bb91cc used 0.82 and got a new face in every scene).
+KEYFRAME_DENOISE_DEFAULT = 0.65
 CONTINUATION_DENOISE_DEFAULT = 0.60
 
 # Agreed continuation strength rule (Task G): 0.50-0.88. Below 0.50 is
@@ -106,6 +107,8 @@ def build_negative_prompt() -> str:
         "bad anatomy, deformed, ugly, blurry, low quality, watermark, "
         "text, signature, extra limbs, mutated, distorted face, "
         "inconsistent character, "
+        "white background, blank background, circular frame, border, "
+        "picture frame, "
         "photorealistic, photo, photograph, realistic, hyperrealistic, "
         "3d render, cgi, ultra detailed, 8k, 4k, hdr"
     )
@@ -242,11 +245,18 @@ def _resolve_generation_params(gen_params: dict):
         "user_seed_override": gen_params.get("seed", None),
     }
     model_key = gen_params.get("model", default_model_key)
+    model_info = None
     try:
         model_info = get_model(model_key)
         ckpt_name = model_info["filename"]
     except ValueError:
         ckpt_name = model_key
+    # UI sends denoise only when the user changed it. Otherwise use the
+    # model's tuned value instead of the hard-coded default.
+    if params["denoise_override"] is None and model_info:
+        params["denoise_override"] = model_info.get("optimal_denoise")
+    if params["denoise_continuation"] is None and model_info:
+        params["denoise_continuation"] = model_info.get("optimal_denoise_continuation")
     params.update({
         "ckpt_name": ckpt_name,
         "sampler": gen_params.get("sampler", "euler"),
@@ -546,6 +556,19 @@ def generate_all_frames_quality(
                     resolved_prompt = resolve_prompt_tokens(
                         frame_directive.full_prompt or "", anchor
                     ) if anchor else (frame_directive.full_prompt or "")
+                    # The storyboard's camera and pose fields were never sent to
+                    # the model, so every keyframe came out as a close-up
+                    # portrait. Add them when the prompt does not have them.
+                    prompt_lower = resolved_prompt.lower()
+                    extra = []
+                    camera_angle = (frame_directive.camera_angle or "").strip()
+                    subject_pose = (frame_directive.subject_pose or "").strip()
+                    if camera_angle and camera_angle.lower() not in prompt_lower:
+                        extra.append(camera_angle)
+                    if subject_pose and subject_pose.lower() not in prompt_lower:
+                        extra.append(subject_pose)
+                    if extra:
+                        resolved_prompt = f"{resolved_prompt}, {', '.join(extra)}"
                     full_prompt = (
                         f"{resolved_prompt}, {style_trigger}, "
                         f"{scene.color_palette}, illustration, stylized"
