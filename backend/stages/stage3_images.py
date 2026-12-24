@@ -24,7 +24,10 @@ import json
 import random
 from PIL import Image
 
-from comfyui_client import ComfyUIClient, COMFYUI_MODEL
+from comfyui_client import (
+    ComfyUIClient, COMFYUI_MODEL,
+    IPADAPTER_ENABLED, IPADAPTER_MODEL, IPADAPTER_WEIGHT,
+)
 from job_manager import log_progress, is_cancelled, report_frame_progress
 from models.comfyui_registry import get_model, default_model_key
 from models.lora_registry import STYLE_LORAS
@@ -84,6 +87,19 @@ CONTINUATION_DENOISE_DEFAULT = 0.50
 # motion, so small pixel changes still read as visible motion.
 CONTINUATION_STRENGTH_MIN = 0.40
 CONTINUATION_STRENGTH_MAX = 0.75
+
+# A keyframe starts a NEW scene. When IP-Adapter is ON it holds the character,
+# so a higher keyframe denoise lets the new place, shot and light replace the
+# plain studio look of the reference image. When IP-Adapter is OFF the model
+# denoise stays, so the face does not change.
+KEYFRAME_SCENE_CHANGE_DENOISE = float(
+    os.environ.get("KEYFRAME_SCENE_CHANGE_DENOISE", "0.68")
+)
+# IP-Adapter weight on scene keyframes: slightly lower than on continuations,
+# so the character stays the same but the new place can show.
+IPADAPTER_KEYFRAME_WEIGHT = float(
+    os.environ.get("IPADAPTER_KEYFRAME_WEIGHT", "0.65")
+)
 
 # Inter-frame delay for GPU thermal management. Re-read fresh from env each
 # frame in both generation loops.
@@ -403,7 +419,10 @@ def generate_all_frames_fast(
                                       total_frames_count, elapsed_seconds=time.time() - stage_start)
                 continue
 
-            resolved_prompt = resolve_prompt_tokens(frame_directive.full_prompt, anchor)
+            no_character_fast = (getattr(scene, "character_in_scene", None) is False)
+            resolved_prompt = resolve_prompt_tokens(
+                frame_directive.full_prompt, None if no_character_fast else anchor
+            )
             if not resolved_prompt:
                 raise FrameGenerationError(
                     frame_counter,
@@ -416,13 +435,15 @@ def generate_all_frames_fast(
 
             try:
                 full_prompt, _ = _compact_prompt(
-                    resolved_prompt, anchor,
+                    resolved_prompt,
+                    None if no_character_fast else anchor,
                     lead_tags=[style_info.get("trigger_word")],
                 )
                 generated_image = client.text_to_image(
                     prompt=full_prompt,
                     model=TEXT_TO_IMAGE_MODEL,
-                    negative_prompt=NEGATIVE_PROMPT,
+                    negative_prompt=(NEGATIVE_PROMPT + ", character, person, people, crowd"
+                                     if no_character_fast else NEGATIVE_PROMPT),
                     width=width,
                     height=height,
                     num_inference_steps=steps,
@@ -453,6 +474,9 @@ def generate_all_frames_fast(
                 prompt_used=resolved_prompt,
                 strength_used=None,
                 transition_from_previous=_transition_for(scene, frame_directive),
+                camera_move=getattr(scene, "camera_move", None),
+                emotion=(getattr(scene, "emotion", None)
+                         or getattr(scene, "mood", None)),
             ))
             _save_checkpoint(job_dir, "fast", generated_frames, total_frames_count)
             report_frame_progress(progress_job_id, len(generated_frames),
@@ -524,6 +548,18 @@ def generate_all_frames_quality(
         log_progress(progress_job_id,
             f"[Stage 3 QUALITY] Resuming: {len(existing)}/{total_frame_count} frames already done", "info")
 
+    # Show IP-Adapter state in the job log so it is easy to see if it is off.
+    if USE_COMFYUI:
+        if IPADAPTER_ENABLED and getattr(client, "ipadapter_ok", True):
+            log_progress(progress_job_id,
+                f"[Stage 3] IP-Adapter: ON ({IPADAPTER_MODEL}, weight {IPADAPTER_WEIGHT}) — "
+                f"every Quality image gets the reference picture", "info")
+        else:
+            log_progress(progress_job_id,
+                f"[Stage 3] WARNING: IP-Adapter is OFF ({'ComfyUI rejected it earlier' if not getattr(client, 'ipadapter_ok', True) else 'IPADAPTER_ENABLED=false'}) — "
+                f"character look relies on img2img only", "warn")
+    ipa_reject_warned = False
+
     # ── Reference image (visual DNA for every Quality frame) ───────────────
     if resume and os.path.isfile(reference_path):
         reference_image_data = Image.open(reference_path).convert("RGB")
@@ -576,8 +612,13 @@ def generate_all_frames_quality(
     stage_start = time.time()
 
     for scene in storyboard.scenes:
+        no_character = (getattr(scene, "character_in_scene", None) is False)
+        scene_note = " (insert shot, no character)" if no_character else ""
+        scene_camera = getattr(scene, "camera_move", None)
+        if scene_camera and scene_camera != "still":
+            scene_note += f" (camera: {scene_camera})"
         log_progress(progress_job_id,
-            f"[Stage 3] Scene {scene.scene_id} — {len(scene.frames)} frames", "info")
+            f"[Stage 3] Scene {scene.scene_id} — {len(scene.frames)} frames{scene_note}", "info")
 
         for frame_directive in scene.frames:
             slot_index += 1
@@ -615,15 +656,18 @@ def generate_all_frames_quality(
             try:
                 if frame_directive.type == FrameType.KEYFRAME:
                     resolved_prompt = resolve_prompt_tokens(
-                        frame_directive.full_prompt or "", anchor
-                    ) if anchor else (frame_directive.full_prompt or "")
+                        frame_directive.full_prompt or "",
+                        None if no_character else anchor,
+                    )
                     # The storyboard's camera and pose fields were never sent to
                     # the model, so every keyframe came out as a close-up
                     # portrait. Add them when the prompt does not have them.
                     full_prompt, prompt_words = _compact_prompt(
-                        resolved_prompt, anchor,
-                        lead_tags=[frame_directive.camera_angle,
-                                   frame_directive.subject_pose],
+                        resolved_prompt,
+                        None if no_character else anchor,
+                        lead_tags=([frame_directive.camera_angle,
+                                    frame_directive.subject_pose]
+                                   if not no_character else []),
                         tail_tags=[style_trigger, scene.color_palette, "illustration"],
                     )
                     recorded_prompt = full_prompt
@@ -640,35 +684,69 @@ def generate_all_frames_quality(
                             f"[Stage 3] Scene {scene.scene_id} had no scene_seed — "
                             f"derived deterministic seed {keyframe_seed}", "warn")
 
-                    keyframe_strength = (denoise_override if denoise_override is not None
-                                         else KEYFRAME_DENOISE_DEFAULT)
-                    applied_strength = keyframe_strength
+                    if no_character:
+                        # Insert shot: no character, no reference image and no
+                        # IP-Adapter. Text-to-image lets a real new place appear.
+                        keyframe_strength = None
+                        applied_strength = None
+                        current_image = client.text_to_image(
+                            prompt=full_prompt,
+                            model=TEXT_TO_IMAGE_MODEL,
+                            negative_prompt=(NEGATIVE_PROMPT
+                                             + ", character, person, people, crowd, silhouette"),
+                            width=width,
+                            height=height,
+                            num_inference_steps=steps,
+                            guidance_scale=guidance,
+                            seed=keyframe_seed,
+                            ckpt_name=ckpt_name,
+                            sampler_name=sampler,
+                            scheduler=scheduler,
+                            lora_file=lora_file,
+                            lora_weight=lora_weight,
+                        )
+                    else:
+                        ipa_active = bool(
+                            USE_COMFYUI and IPADAPTER_ENABLED
+                            and getattr(client, "ipadapter_ok", True)
+                        )
+                        keyframe_strength = (denoise_override if denoise_override is not None
+                                             else KEYFRAME_DENOISE_DEFAULT)
+                        # With IP-Adapter ON the character is held by the
+                        # reference picture, so a higher denoise lets the new
+                        # place, shot and light replace the studio look.
+                        if ipa_active and keyframe_strength < KEYFRAME_SCENE_CHANGE_DENOISE:
+                            keyframe_strength = KEYFRAME_SCENE_CHANGE_DENOISE
+                        applied_strength = keyframe_strength
 
-                    current_image = client.image_to_image(
-                        image=reference_image_data,
-                        model=IMAGE_TO_IMAGE_MODEL,
-                        prompt=full_prompt,
-                        negative_prompt=NEGATIVE_PROMPT,
-                        strength=keyframe_strength,
-                        width=width,
-                        height=height,
-                        num_inference_steps=steps,
-                        guidance_scale=guidance,
-                        seed=keyframe_seed,
-                        ckpt_name=ckpt_name,
-                        sampler_name=sampler,
-                        scheduler=scheduler,
-                        lora_file=lora_file,
-                        lora_weight=lora_weight,
-                        # Character reference picture for IP-Adapter (optional;
-                        # the client falls back if the add-on/files are missing).
-                        ipadapter_image=reference_image_data,
-                    )
+                        current_image = client.image_to_image(
+                            image=reference_image_data,
+                            model=IMAGE_TO_IMAGE_MODEL,
+                            prompt=full_prompt,
+                            negative_prompt=NEGATIVE_PROMPT,
+                            strength=keyframe_strength,
+                            width=width,
+                            height=height,
+                            num_inference_steps=steps,
+                            guidance_scale=guidance,
+                            seed=keyframe_seed,
+                            ckpt_name=ckpt_name,
+                            sampler_name=sampler,
+                            scheduler=scheduler,
+                            lora_file=lora_file,
+                            lora_weight=lora_weight,
+                            # Character reference picture for IP-Adapter (optional;
+                            # the client falls back if the add-on/files are missing).
+                            ipadapter_image=reference_image_data,
+                            ipadapter_weight=(IPADAPTER_KEYFRAME_WEIGHT if ipa_active
+                                              else IPADAPTER_WEIGHT),
+                        )
 
                 elif frame_directive.type == FrameType.CONTINUATION:
                     cont_text = frame_directive.modifier_prompt or "subtle motion"
                     cont_prompt, prompt_words = _compact_prompt(
-                        cont_text, anchor,
+                        cont_text,
+                        None if no_character else anchor,
                         tail_tags=[scene.color_palette, style_trigger],
                     )
                     recorded_prompt = cont_prompt
@@ -707,8 +785,9 @@ def generate_all_frames_quality(
                         scheduler=scheduler,
                         lora_file=lora_file,
                         lora_weight=lora_weight,
-                        # Same character reference picture on every continuation.
-                        ipadapter_image=reference_image_data,
+                        # Same character reference picture on every continuation
+                        # (insert shots have no character, so no IP-Adapter).
+                        ipadapter_image=(None if no_character else reference_image_data),
                     )
 
                 else:
@@ -734,6 +813,14 @@ def generate_all_frames_quality(
                 current_image.save(frame_path)
                 previous_image = current_image.copy()
 
+                # Tell the user once per run if ComfyUI rejected IP-Adapter.
+                if (USE_COMFYUI and not ipa_reject_warned
+                        and not getattr(client, "ipadapter_ok", True)):
+                    ipa_reject_warned = True
+                    log_progress(progress_job_id,
+                        "[Stage 3] WARNING: ComfyUI rejected IP-Adapter — frames from here use img2img only. "
+                        f"Reason: {str(getattr(client, 'ipadapter_last_error', 'unknown'))[:300]}", "warn")
+
             except Exception as e:
                 log_progress(progress_job_id,
                     f"[Stage 3] ERROR: frame {frame_counter} failed: {e}. Stopping (no placeholder saved).", "error")
@@ -755,6 +842,9 @@ def generate_all_frames_quality(
                 prompt_used=recorded_prompt,
                 strength_used=applied_strength,
                 transition_from_previous=_transition_for(scene, frame_directive),
+                camera_move=getattr(scene, "camera_move", None),
+                emotion=(getattr(scene, "emotion", None)
+                         or getattr(scene, "mood", None)),
             ))
             _save_checkpoint(job_dir, "quality", generated_frames, total_frame_count,
                              reference_image_path=reference_path)

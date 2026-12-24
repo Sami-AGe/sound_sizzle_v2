@@ -52,7 +52,7 @@ def _resolve_settings(clip_length, density, interpolation, max_frames):
     clip_length = max(1.0, min(30.0, clip_length))
 
     if density is None:
-        density = os.environ.get("DENSITY", "standard")
+        density = os.environ.get("DENSITY", "alloc")
     density = normalize_density(density)
 
     if interpolation is None:
@@ -253,7 +253,7 @@ def run_pipeline(
 
         # ── STAGE 4: Video Assembly ──────────────────────────────────────────
         log_progress(progress_job_id,
-            "[Stage 4] Building video with beat-synced effects"
+            "[Stage 4] Building video with scene transitions, camera moves and sparse effects"
             + (" + frame interpolation..." if interpolation else "..."), "info")
         if progress_job_id:
             update_job(progress_job_id, current_stage=4, stage_progress_msg="Building video")

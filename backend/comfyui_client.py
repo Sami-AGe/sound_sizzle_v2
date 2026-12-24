@@ -52,7 +52,8 @@ class ComfyUIClient:
         self.host = host or COMFYUI_HOST
         self.model_name = model_name or COMFYUI_MODEL
         self.session = requests.Session()
-        self.ipadapter_ok = True  # set False if ComfyUI rejects IP-Adapter once
+        self.ipadapter_ok = True  # set False if ComfyUI rejects IP-Adapter once (HTTP 400/422)
+        self.ipadapter_last_error = None
         # Verify API is reachable
         self._check_health()
 
@@ -212,6 +213,10 @@ class ComfyUIClient:
         # files missing), disable it for this run and retry without it.
         ipa_image = kwargs.get("ipadapter_image")
         use_ipa = bool(ipa_image is not None and self.ipadapter_ok and IPADAPTER_ENABLED)
+        if ipa_image is not None and not IPADAPTER_ENABLED:
+            print("[ComfyUI] IP-Adapter is OFF (IPADAPTER_ENABLED=false) — img2img only")
+        elif ipa_image is not None and not self.ipadapter_ok:
+            print("[ComfyUI] IP-Adapter is OFF for this run (ComfyUI rejected it earlier) — img2img only")
         last_error = None
         for attempt in range(1, COMFYUI_MAX_RETRIES + 1):
             try:
@@ -254,10 +259,19 @@ class ComfyUIClient:
                         raise
                     resp = getattr(e, "response", None)
                     detail = f" — {resp.text[:500]}" if resp is not None else ""
-                    print(f"[ComfyUI] IP-Adapter rejected by ComfyUI: {e}{detail}")
-                    print("[ComfyUI] WARNING: IP-Adapter disabled for this run. "
-                          "Frames use the old method. Check the add-on, the files and their names.")
-                    self.ipadapter_ok = False
+                    status = getattr(resp, "status_code", None)
+                    self.ipadapter_last_error = f"{e}{detail}"
+                    print(f"[ComfyUI] IP-Adapter rejected for this image: {e}{detail}")
+                    if status in (400, 422):
+                        # ComfyUI checked the graph and refused the IP-Adapter
+                        # nodes/files. Keep it off until the server restarts.
+                        print("[ComfyUI] WARNING: IP-Adapter disabled for this run. "
+                              "Frames use the old method. Check the add-on, the files and their names.")
+                        self.ipadapter_ok = False
+                    else:
+                        # Server/connection error, not a bad graph. Use no
+                        # IP-Adapter for this image only and try again next time.
+                        print("[ComfyUI] IP-Adapter skipped for this image only; will retry on the next image.")
                     use_ipa = False
                     prompt_id = self.submit_prompt(_make_workflow(False))
                 history = self.wait_for_result(prompt_id)

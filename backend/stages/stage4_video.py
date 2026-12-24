@@ -33,6 +33,7 @@ TRANSITION_SECONDS = {
     "glitch_cut": 0.30,
     "flash_cut": 0.25,
     "hard_cut": 0.0,
+    "fade_black": 0.70,
 }
 
 
@@ -91,11 +92,12 @@ def build_video(
     clip_start: float = 0.0,
 ) -> FinalVideo:
     """
-    Main entry point: renders every frame with sparse, beat-synced effects,
-    composes them into a video clip, and writes the final MP4.
+    Main entry point: renders every frame with a per-scene feeling colour
+    mood, slow camera moves, animated scene transitions, and sparse effects
+    at the major audio moments, then writes the final MP4.
 
-    Effects fire only at the major audio moments (a few biggest hits in the
-    whole song). Every other frame stays clean.
+    Flash/zoom effects fire only at the major audio moments (a few biggest
+    hits in the whole song). Every other frame stays clean.
     """
     output_path = os.path.join(output_dir, job_id, "output.mp4")
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -110,6 +112,15 @@ def build_video(
     previous_scene_last_frame = None
 
     total_frames = len(frame_set.frames)
+
+    # Scene time bounds, so a slow camera move runs over the whole scene and
+    # does not jump back at every generated image.
+    scene_bounds = {}
+    for _fr in frame_set.frames:
+        _a = float(_fr.timestamp)
+        _b = _a + float(_fr.hold_duration or _fr.duration or 0.0)
+        _lo, _hi = scene_bounds.get(_fr.scene_id, (_a, _b))
+        scene_bounds[_fr.scene_id] = (min(_lo, _a), max(_hi, _b))
     use_interp = bool(interpolation and ffmpeg_available())
     if interpolation and not use_interp:
         log_progress(job_id, "[Stage 4] Interpolation is ON but ffmpeg was not found — "
@@ -119,6 +130,7 @@ def build_video(
         log_progress(job_id, "[Stage 4] Frame interpolation ON (FFmpeg minterpolate, "
                              "inside scenes only)", "info")
 
+    logged_mood_scenes = set()
     major_times = sorted(float(t) for t in (getattr(audio_data, "major_moments", None) or []))
     if major_times:
         log_progress(job_id, "[Stage 4] Major audio moments (effects only here): "
@@ -193,9 +205,39 @@ def build_video(
                     0, min(num_frames - 1, int(round((m - frame.timestamp) * TARGET_FPS)))
                 ))
 
+        emotion_word = getattr(frame, "emotion", None) or getattr(audio_data, "detected_mood", None)
+        emotion_grade = lookup_emotion_grade(emotion_word)
+        if frame.scene_id not in logged_mood_scenes:
+            logged_mood_scenes.add(frame.scene_id)
+            if emotion_grade is not None:
+                log_progress(job_id,
+                    f"[Stage 4] Scene {frame.scene_id} colour mood: {emotion_word}", "info")
+
+        camera_move = getattr(frame, "camera_move", None)
+        s_start, s_end = scene_bounds.get(
+            frame.scene_id, (frame.timestamp, frame.timestamp + duration)
+        )
+        scene_len = max(0.01, s_end - s_start)
+        fade_in_frames = min(num_frames, int(round(0.4 * TARGET_FPS))) if i == 0 else 0
+
         frame_images = []
         for f_idx in range(num_frames):
             current_frame = base_frames[f_idx].copy()
+
+            # Slow camera move for the whole scene (zoom / pan), not on a beat
+            if camera_move and camera_move != "still":
+                cam_progress = (frame.timestamp - s_start
+                                + (f_idx + 1) / float(TARGET_FPS)) / scene_len
+                current_frame = apply_camera_move(current_frame, cam_progress, camera_move)
+                effects_log.add("camera_move")
+
+            # Fade in from black at the start of the video
+            if fade_in_frames > 0 and f_idx < fade_in_frames:
+                alpha = (f_idx + 1) / float(fade_in_frames)
+                current_frame = cv2.addWeighted(
+                    current_frame, alpha, np.zeros_like(current_frame), 1.0 - alpha, 0
+                )
+                effects_log.add("fade_in")
 
             # Scene transition animated over its sub-frames
             if (transition_frames > 0 and previous_scene_last_frame is not None
@@ -220,8 +262,12 @@ def build_video(
                     effects_log.add("major_moment_hit")
                     break
 
-            # Static look only: colour tone + light film grain. These do not
-            # move the image, so the shot stays calm between major moments.
+            # Static look only: feeling colour mood + colour tone + light film
+            # grain. These do not move the image, so the shot stays calm
+            # between major moments.
+            if emotion_grade is not None:
+                current_frame = apply_emotion_grade(current_frame, emotion_word)
+                effects_log.add("emotion_grade")
             current_frame = apply_color_grade(current_frame, energy, brightness)
             effects_log.add("color_grade")
             current_frame = apply_film_grain(
@@ -328,7 +374,53 @@ def apply_scene_transition(current_frame, prev_frame, transition_type: str,
         flash_strength = 1.0 - progress
         return apply_flash(current_frame, flash_strength)
 
+    if transition_type == "fade_black":
+        # Fade the old scene to black, then fade the new scene in from black.
+        black = np.zeros_like(current_frame)
+        if progress < 0.5:
+            alpha = 1.0 - progress * 2.0
+            return cv2.addWeighted(prev_frame, alpha, black, 1.0 - alpha, 0)
+        alpha = (progress - 0.5) * 2.0
+        return cv2.addWeighted(black, 1.0 - alpha, current_frame, alpha, 0)
+
     return current_frame.copy()
+
+
+def apply_camera_move(image, progress, move: str):
+    """Slow camera move inside one scene. No beat sync, no jump.
+
+    move: zoom_in, zoom_out, pan_left, pan_right, still.
+    progress: 0.0 at the start of the scene, 1.0 at the end.
+    """
+    move = str(move or "still").strip().lower()
+    if move not in ("zoom_in", "zoom_out", "pan_left", "pan_right"):
+        return image
+    p = float(np.clip(progress, 0.0, 1.0))
+    eased = p * p * (3.0 - 2.0 * p)
+    h, w = image.shape[:2]
+    if move == "zoom_in":
+        scale = 1.0 + 0.07 * eased
+    elif move == "zoom_out":
+        scale = 1.07 - 0.07 * eased
+    else:
+        scale = 1.07
+    if abs(scale - 1.0) < 1e-4:
+        return image.copy()
+    new_w = max(w, int(round(w * scale)))
+    new_h = max(h, int(round(h * scale)))
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    max_dx = new_w - w
+    max_dy = new_h - h
+    if move == "pan_left":
+        x0 = int(round(max_dx * (1.0 - eased)))
+    elif move == "pan_right":
+        x0 = int(round(max_dx * eased))
+    else:
+        x0 = max_dx // 2
+    y0 = max_dy // 2
+    x0 = max(0, min(max_dx, x0))
+    y0 = max(0, min(max_dy, y0))
+    return np.ascontiguousarray(resized[y0:y0 + h, x0:x0 + w])
 
 
 def apply_camera_motion(image, progress, energy, frame_seed=1):
@@ -435,6 +527,66 @@ def apply_color_grade(image, energy, brightness):
         img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
 
     return np.clip(img, 0, 255).astype(np.uint8)
+
+
+# Per-scene feeling -> colour look. This is a static colour grade for the whole
+# scene (not a beat-synced effect). It turns the feeling of the lyric line into
+# a visible mood: warm faded orange for nostalgic, cold blue for sad, and so on.
+# Channels are B, G, R multipliers. "fade" lifts the blacks like old film.
+EMOTION_GRADES = {
+    "nostalgic": {"r": 1.08, "g": 1.01, "b": 0.88, "sat": 0.86, "bri": 1.02, "fade": 0.06},
+    "sad":       {"r": 0.92, "g": 0.98, "b": 1.10, "sat": 0.76, "bri": 0.96, "fade": 0.03},
+    "lonely":    {"r": 0.92, "g": 0.98, "b": 1.10, "sat": 0.74, "bri": 0.95, "fade": 0.03},
+    "happy":     {"r": 1.07, "g": 1.03, "b": 0.96, "sat": 1.16, "bri": 1.04, "fade": 0.0},
+    "joyful":    {"r": 1.07, "g": 1.03, "b": 0.96, "sat": 1.16, "bri": 1.04, "fade": 0.0},
+    "hopeful":   {"r": 1.07, "g": 1.02, "b": 0.99, "sat": 1.08, "bri": 1.04, "fade": 0.02},
+    "peaceful":  {"r": 0.98, "g": 1.03, "b": 1.03, "sat": 0.92, "bri": 1.02, "fade": 0.05},
+    "romantic":  {"r": 1.07, "g": 0.99, "b": 1.02, "sat": 1.00, "bri": 1.02, "fade": 0.04},
+    "angry":     {"r": 1.12, "g": 0.94, "b": 0.90, "sat": 1.14, "bri": 0.97, "fade": 0.0, "contrast": 1.10},
+    "tense":     {"r": 1.10, "g": 0.94, "b": 0.92, "sat": 1.06, "bri": 0.96, "fade": 0.0, "contrast": 1.08},
+    "dark":      {"r": 0.94, "g": 0.97, "b": 1.10, "sat": 0.90, "bri": 0.94, "fade": 0.0},
+    "energetic": {"r": 1.05, "g": 1.01, "b": 0.97, "sat": 1.18, "bri": 1.03, "fade": 0.0},
+}
+
+
+def lookup_emotion_grade(emotion):
+    """Finds the colour mood for a feeling word, or None."""
+    key = str(emotion or "").strip().lower()
+    if not key:
+        return None
+    if key in EMOTION_GRADES:
+        return EMOTION_GRADES[key]
+    for word, grade in EMOTION_GRADES.items():
+        if word in key:
+            return grade
+    return None
+
+
+def apply_emotion_grade(image, emotion, strength: float = 1.0):
+    """Applies the colour mood of a feeling word. Unknown feeling = no change."""
+    grade = lookup_emotion_grade(emotion)
+    if grade is None:
+        return image
+    k = float(np.clip(strength, 0.0, 1.0))
+    if k <= 0.0:
+        return image
+    f = image.astype(np.float32)
+    f[:, :, 2] *= 1.0 + (grade["r"] - 1.0) * k     # red
+    f[:, :, 1] *= 1.0 + (grade["g"] - 1.0) * k     # green
+    f[:, :, 0] *= 1.0 + (grade["b"] - 1.0) * k     # blue
+    c = 1.0 + (grade.get("contrast", 1.0) - 1.0) * k
+    if abs(c - 1.0) > 1e-3:
+        f = (f - 127.5) * c + 127.5
+    f *= 1.0 + (grade["bri"] - 1.0) * k
+    sat = 1.0 + (grade["sat"] - 1.0) * k
+    if abs(sat - 1.0) > 1e-3:
+        lum = (0.299 * f[:, :, 2] + 0.587 * f[:, :, 1]
+               + 0.114 * f[:, :, 0])[:, :, np.newaxis]
+        f = lum + (f - lum) * sat
+    fade = float(grade.get("fade", 0.0)) * k
+    if fade > 0:
+        f = f * (1.0 - fade) + 255.0 * fade
+    return np.clip(f, 0, 255).astype(np.uint8)
 
 
 def apply_vignette(image, strength):

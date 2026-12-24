@@ -138,7 +138,7 @@ FAST_MODE_JSON_SCHEMA = '''
       "setting": "physical location / environment",
       "mood": "emotional tone",
       "color_palette": "color description",
-      "transition_from_previous": "cut or fade or glitch_cut",
+      "transition_from_previous": "hard_cut or dissolve or flash_cut or glitch_cut or fade_black",
       "frames": [
         {
           "frame_id": 1,
@@ -180,7 +180,7 @@ QUALITY_MODE_JSON_SCHEMA = '''
       "setting": "physical location / environment",
       "mood": "emotional tone",
       "color_palette": "color description",
-      "transition_from_previous": "cut or fade or glitch_cut",
+      "transition_from_previous": "hard_cut or dissolve or flash_cut or glitch_cut or fade_black",
       "frames": [
         {
           "frame_id": 1,
@@ -342,7 +342,11 @@ Tempo: {audio_data.tempo:.1f} BPM (measured on the full song)
 Overall mood: {audio_data.detected_mood}
 Major audio moments in this clip (biggest hits in the whole song): {major_text}
 Tonal brightness: {"bright and energetic" if audio_data.spectral_centroid_mean > 0.5 else "dark and heavy"}
-Lyrics: {(audio_data.transcript or "instrumental")[:100]}
+Lyrics: {(audio_data.transcript or "instrumental")[:120]}
+
+Lyrics by time (clip time) — every scene takes its feeling from the line sung
+in its time window:
+{format_lyric_timeline(audio_data)}
 
 Energy sections:
 {energy_sections}
@@ -383,6 +387,8 @@ TRANSITION triggers:
 - Beat change without onset → transition_from_previous = "hard_cut"
 - Low energy scene change → transition_from_previous = "dissolve"
 - Major drop (loudest onset) → transition_from_previous = "flash_cut"
+- Big change of place, time or feeling (sad or nostalgic words) → transition_from_previous = "fade_black"
+- Soft, sad or nostalgic scene change → transition_from_previous = "dissolve"
 - If character changes pose → describe the pose change in what_changes
 
 Color rules by mood:
@@ -394,6 +400,30 @@ Color rules by mood:
 
 Lyric symbolism to encode visually:
 {lyric_symbols}
+
+Lyrics by time (clip time) — take the scene's feeling from the line sung in its time range:
+{format_lyric_timeline(audio_data)}
+
+SCENE CHANGE RULES (the video must show a story, not one picture again):
+1. Every new scene is a DIFFERENT place, or the same place at a clearly
+   different shot and light, from the scene before it.
+2. Vary the shot scale from scene to scene (wide establishing shot, medium
+   shot, close-up, wide shot). Never use the same shot twice in a row.
+3. Put the scene's feeling into concrete words: place, weather, time of day,
+   light, colors and one object. Do NOT write the feeling word itself
+   (nostalgic, sad, happy) in an image prompt.
+4. transition_from_previous: use fade_black for a big change of place, time or
+   feeling; dissolve for a soft change; hard_cut for a beat; flash_cut or
+   glitch_cut only on a loud hit.
+
+Color and light by feeling (use concrete words only):
+- nostalgic -> warm faded orange, soft gold light, dust in the air, old place
+- sad / lonely -> cold blue gray, rain or fog, dim soft light, empty wide space
+- happy / joyful -> bright warm sunlight, clear sky, saturated colors, open place
+- hopeful -> sunrise gold and soft pink, light from behind, open road
+- peaceful -> soft diffused light, pastel green and blue, calm sky
+- angry / tense -> deep red and black, harsh contrast, tight frame, hard shadows
+- dark -> deep navy and purple, night, single harsh rim light
 
 ══════════════════════════════════════════════
 EMOTIONAL ARC (map scenes to this)
@@ -454,6 +484,7 @@ def build_alloc_outline_prompt(
     energy_hint = derive_energy_visual_hint(audio_data)
     arc_hints = derive_arc_hints(audio_data)
     lyric_symbols = extract_lyric_symbols(audio_data.transcript)
+    lyric_timeline = format_lyric_timeline(audio_data)
     unique_moments_text = _format_unique_moments(
         audio_data.unique_moments if audio_data.unique_moments else []
     )
@@ -464,10 +495,17 @@ def build_alloc_outline_prompt(
 
     scene_lines = []
     for c in candidates:
-        scene_lines.append(
+        line = (
             f"Scene {c['scene_id']} | {c['start_time']:.2f}s-{c['end_time']:.2f}s "
             f"({c['end_time'] - c['start_time']:.2f}s long)"
         )
+        sung = lyric_window_text(audio_data, c["start_time"], c["end_time"])
+        if sung:
+            line += f' | sung here: "{sung[:90]}"'
+            feeling = guess_emotion_from_text(sung)
+            if feeling:
+                line += f" | feeling hint: {feeling}"
+        scene_lines.append(line)
     scene_list = "\n".join(scene_lines)
 
     return f"""
@@ -483,8 +521,10 @@ LOCKED CHARACTER ANCHOR (added to every image by the system)
 ══════════════════════════════════════════════
 Character: {anchor["full_anchor_text"]}
 Style anchor: {anchor["style_anchor"]}
-One character only. The character is in every frame. Do not write hair, eyes
-or clothing in prompts; the system adds the anchor automatically.
+The character is the same person in every scene where the character appears.
+Do not write hair, eyes or clothing in prompts; the system adds the anchor
+automatically. Some scenes are insert shots with no character (see SCENE
+CHANGE RULES).
 
 ══════════════════════════════════════════════
 SIMPLICITY RULES — MOST IMPORTANT
@@ -503,6 +543,36 @@ simple pose per image.
 6. ONE character only. No crowds, no second person, no background people.
 7. Effects (flash, zoom) happen only at major audio moments. Never write them
    into prompts.
+
+══════════════════════════════════════════════
+SCENE CHANGE AND EMOTION RULES — MOST IMPORTANT
+══════════════════════════════════════════════
+The video must not look like the same picture again and again. Each scene is
+a new shot in a story that follows the words of the song.
+
+1. NEW PLACE: every scene uses a DIFFERENT setting from the scene before it.
+   If two scenes share a place, the second one must use a clearly different
+   shot (for example wide shot then close-up) and a different light.
+2. SHOT RHYTHM: change the shot scale from scene to scene, for example
+   wide establishing shot -> medium shot -> close-up -> insert shot -> wide
+   shot. Never use the same shot in two scenes in a row.
+3. INSERT SHOTS (no character): at least one scene in the middle of the clip
+   must have character_in_scene = "no". It shows what the words feel like:
+   rain on a window, an empty road, birds in the sky, a bench, a letter, a cup,
+   clouds, city lights. For this scene set action_type = "still",
+   action_states = [], and describe only the place, object, sky or weather in
+   keyframe_prompt. Never put two no-character scenes in a row, and never use
+   one as the first or last scene.
+4. EMOTION FROM THE WORDS: read the lyric line sung during the scene's time
+   window (see LYRICS BY TIME). Write the feeling of that line in "emotion"
+   (nostalgic, sad, lonely, happy, hopeful, peaceful, angry, tense, ...).
+   Do NOT write the feeling word in keyframe_prompt. Translate it into
+   concrete words: place, weather, time of day, light, colors and one object.
+   Example: "nostalgic" -> old school yard at sunset, warm orange light, long
+   shadows, empty swing.
+5. CAMERA MOVE: choose ONE slow move for the whole scene:
+   zoom_in (push in on a face or object), zoom_out (pull back to show the
+   place), pan_left, pan_right, or still.
 
 ══════════════════════════════════════════════
 ACTION TYPES AND ACTION STATES
@@ -540,7 +610,11 @@ Full song: {full_duration:.1f}s; this clip is {slice_start:.1f}s-{slice_start + 
 Tempo: {audio_data.tempo:.1f} BPM (measured on the full song)
 Overall mood: {audio_data.detected_mood}
 Major audio moments in this clip (biggest hits in the whole song): {major_text}
-Lyrics: {(audio_data.transcript or "instrumental")[:100]}
+Lyrics: {(audio_data.transcript or "instrumental")[:120]}
+
+Lyrics by time (clip time) — every scene takes its feeling from the line sung
+in its time window:
+{lyric_timeline}
 
 Energy sections:
 {energy_sections}
@@ -567,15 +641,18 @@ CAMERA & FRAMING — be specific:
 LIGHTING — be specific: single key light from upper left, soft diffused light,
 harsh rim light from behind, dappled sunlight, neon glow from the right.
 
-TRANSITION (scene change): high energy onset -> glitch_cut; beat change ->
-hard_cut; low energy change -> dissolve; major drop -> flash_cut.
+TRANSITION (scene change): big change of place, time or feeling -> fade_black;
+soft change -> dissolve; beat change -> hard_cut; high energy onset ->
+glitch_cut; major drop -> flash_cut.
 
-Color rules by mood:
-- intense_aggressive / dark_powerful -> deep reds, blacks, harsh contrasts
-- energetic_euphoric / uplifting_heroic -> warm golds, whites, saturated colors
-- melancholic_lonely / peaceful_dreamy -> desaturated blues, purples, soft fog
-- chaotic_anxious -> mixed complementary colors, harsh shadows, broken light
-- neutral_cinematic -> cool neutrals, single key light, film contrast
+Color and light by emotion (use concrete words only, never the feeling word):
+- nostalgic -> warm faded orange, soft gold light, dust in the air, old place
+- sad / lonely -> cold blue gray, rain or fog, dim soft light, empty wide space
+- happy / joyful -> bright warm sunlight, clear sky, saturated colors, open place
+- hopeful -> sunrise gold and soft pink, light from behind, open road
+- peaceful -> soft diffused light, pastel green and blue, calm sky
+- angry / tense -> deep red and black, harsh contrast, tight frame, hard shadows
+- dark -> deep navy and purple, night, single harsh rim light
 
 Lyric symbolism:
 {lyric_symbols}
@@ -591,6 +668,9 @@ CANDIDATE SCENES — FIXED, DO NOT CHANGE
 The director already chose these scene slots and their times. Use exactly
 these scene ids, start_time and end_time. Do NOT add, remove or retime scenes.
 The director may drop some scenes later.
+When a line says "sung here", build that scene from those words: use the
+objects, places and weather they name, and set "emotion" to the feeling they
+carry. Use the feeling hint when it fits the words, or pick a better one.
 
 {scene_list}
 
@@ -610,6 +690,9 @@ Return ONLY valid JSON. Every field below MUST be present in every scene.
       "setting": "physical location / environment",
       "mood": "emotional tone",
       "color_palette": "color description",
+      "emotion": "nostalgic",
+      "character_in_scene": "yes",
+      "camera_move": "zoom_in",
       "transition_from_previous": "dissolve",
       "shot": "extreme close-up, eye level",
       "subject_pose": "2-5 words pose at the start of the scene",
@@ -626,7 +709,11 @@ Return ONLY valid JSON. Every field below MUST be present in every scene.
 STRUCTURE REQUIREMENTS
 ══════════════════════════════════════════════
 - Exactly {len(candidates)} scenes, with the exact scene_id, start_time and end_time from the list above
-- transition_from_previous must be one of: hard_cut, dissolve, flash_cut, glitch_cut
+- setting must be a DIFFERENT place from the previous scene (or the same place at a clearly different shot and light)
+- emotion: one word for the lyric line in the scene's time window (nostalgic, sad, lonely, happy, hopeful, peaceful, angry, tense, ...)
+- character_in_scene: "yes" or "no". Use "no" for at least one middle insert shot; never first, never last, never two in a row. For "no": action_type = "still", action_states = [], keyframe_prompt describes only the place, object, sky or weather
+- camera_move must be one of: zoom_in, zoom_out, pan_left, pan_right, still
+- transition_from_previous must be one of: hard_cut, dissolve, flash_cut, glitch_cut, fade_black
 - action_type must be one of the action types listed above
 - action_states must be [] for a still scene, and 1-5 short states for an action scene
 - importance must be an integer from 1 to 5
@@ -703,6 +790,124 @@ def extract_lyric_symbols(transcript: Optional[str]) -> str:
         "'fire inside' → warm light source emanating from character. "
         "Do not illustrate lyrics literally — translate them into visual mood and composition."
     )
+
+
+# Feeling word → concrete picture words. The small image model does not
+# understand feelings, so the storyboard writes these concrete words instead.
+EMOTION_VISUALS = {
+    "nostalgic": "warm faded orange, soft gold light, dust in the air, old place",
+    "sad": "cold blue gray, rain or fog, dim soft light, empty wide space",
+    "lonely": "cold blue gray, single lamp, large empty space, distant small figure",
+    "happy": "bright warm sunlight, clear sky, saturated colors, open place",
+    "joyful": "bright warm sunlight, clear sky, saturated colors, open place",
+    "hopeful": "sunrise gold and soft pink, light from behind, open road",
+    "peaceful": "soft diffused light, pastel green and blue, calm sky",
+    "angry": "deep red and black, harsh contrast, tight frame, hard shadows",
+    "tense": "deep red and black, harsh contrast, tight frame, hard shadows",
+    "energetic": "bright saturated colors, strong diagonal, hard light, motion",
+    "dark": "deep navy and purple, night, single harsh rim light",
+    "romantic": "soft pink and warm gold, sunset glow, gentle light, bokeh",
+}
+
+
+def emotion_visual_hint(emotion: Optional[str]) -> str:
+    """Returns concrete colour/light words for a feeling word, or ''."""
+    key = str(emotion or "").strip().lower()
+    if key in EMOTION_VISUALS:
+        return EMOTION_VISUALS[key]
+    for word, hint in EMOTION_VISUALS.items():
+        if word in key:
+            return hint
+    return ""
+
+
+# Words in a lyric line -> feeling. Used as a hint next to each scene slot, so
+# every scene follows the words that are sung during that scene.
+LYRIC_EMOTION_KEYWORDS = [
+    ("nostalgic", ("remember", "memory", "memories", "used to", "yesterday",
+                   "childhood", "old days", "back then", "photograph", "long ago",
+                   "when we were young", "school yard")),
+    ("sad", ("sad", "cry", "crying", "tears", "tear", "hurt", "pain", "broken",
+             "goodbye", "farewell", "miss you", "lost", "sorrow", "regret", "melancholy",
+             "rain", "gray sky", "grey sky")),
+    ("lonely", ("lonely", "alone", "empty", "nobody", "no one", "silence", "all by myself")),
+    ("happy", ("happy", "joy", "smile", "laugh", "sunshine", "sunny", "sun",
+               "celebrate", "dance", "good time", "feeling fine", "so free")),
+    ("hopeful", ("hope", "tomorrow", "rise", "believe", "dream", "try again", "stronger",
+                 "shine", "new day", "carry on")),
+    ("peaceful", ("peace", "calm", "quiet", "gentle", "breeze", "sleep", "rest", "home")),
+    ("romantic", ("love", "heart", "kiss", "baby", "darling", "forever", "together")),
+    ("angry", ("angry", "hate", "rage", "fight", "war", "scream", "mad", "burn it")),
+    ("tense", ("fear", "scared", "danger", "run", "hide", "nightmare", "trapped", "weak")),
+]
+
+
+def guess_emotion_from_text(text: Optional[str]) -> str:
+    """Picks a feeling word from lyric words. Returns '' when nothing matches."""
+    low = f" {str(text or '').lower()} "
+    if len(low.strip()) < 3:
+        return ""
+    best_word, best_hits = "", 0
+    for emotion, words in LYRIC_EMOTION_KEYWORDS:
+        hits = sum(1 for w in words if w in low)
+        if hits > best_hits:
+            best_word, best_hits = emotion, hits
+    return best_word
+
+
+def lyric_window_text(audio_data: AudioAnalysisResult, start: float, end: float) -> str:
+    """Lyric lines sung during [start, end] (clip time), joined into one string."""
+    segments = getattr(audio_data, "transcript_segments", None) or []
+    parts = []
+    for seg in segments:
+        try:
+            a = float(seg.get("start", 0.0))
+            b = float(seg.get("end", a))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if b >= float(start) - 0.2 and a <= float(end) + 0.2:
+            txt = str(seg.get("text") or "").strip()
+            if txt:
+                parts.append(txt)
+    return " ".join(parts)
+
+
+def lyric_emotion_for_window(audio_data: AudioAnalysisResult, start: float, end: float) -> str:
+    """Feeling word for the words sung in one scene window. '' when unknown."""
+    text = lyric_window_text(audio_data, start, end)
+    if text:
+        return guess_emotion_from_text(text)
+    if not (getattr(audio_data, "transcript_segments", None) or []):
+        # Old analysis or a song with no timed lines: use the plain transcript.
+        return guess_emotion_from_text(getattr(audio_data, "transcript", None))
+    return ""
+
+
+def format_lyric_timeline(audio_data: AudioAnalysisResult, max_lines: int = 24) -> str:
+    """Lyrics with start and end times (clip time) for scene-by-scene emotion.
+
+    Whisper segments give the time of each sung line. When the analysis has no
+    timed lines (old saved analysis or instrumental), falls back to the plain
+    transcript or a short note.
+    """
+    segments = getattr(audio_data, "transcript_segments", None) or []
+    lines = []
+    for seg in segments:
+        try:
+            a = float(seg.get("start", 0.0))
+            b = float(seg.get("end", a))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        txt = str(seg.get("text") or "").strip()
+        if not txt:
+            continue
+        lines.append(f'  {a:.1f}s-{b:.1f}s: "{txt}"')
+    if lines:
+        return "\n".join(lines[:max_lines])
+    tr = (getattr(audio_data, "transcript", None) or "").strip()
+    if len(tr) >= 3:
+        return f'  "{tr[:300]}" (words only, no line times)'
+    return "  No lyrics detected — follow the energy arc and the overall mood."
 
 
 # ─────────────────────────────────────────────────────────────────────────

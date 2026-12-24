@@ -40,7 +40,8 @@ Audio Clip (10 / 20 / 30 s)
     Every finished frame is saved to temp/<job_id>/generation_progress.json. No grey placeholders.
     ↓ Stage 4: Video Assembly (OpenCV + FFmpeg + MoviePy v2)
     FFmpeg minterpolate inside each scene only (never across scene cuts),
-    6 beat-synced effects + mood color grade + animated storyboard transitions
+    per-scene feeling colour mood + slow camera moves + animated scene transitions
+    + one short effect at the major audio moments
     → 1080×1080 MP4 video output
 ```
 
@@ -182,7 +183,7 @@ sound_sizzle_fyp/
 | `style` | string | Yes | Style key: `none`, `mha`, `ghibli`, `cyberpunk_anime` |
 | `mode` | string | No | `fast` or `quality` (default: `GENERATION_MODE` env, default `quality`) |
 | `clip_length` | int | No | `10`, `20` or `30` seconds (default: `CLIP_LENGTH` env) |
-| `density` | string | No | `light` (0.5 img/s), `standard` (1), `dense` (2), `max` (5) (default: `DENSITY` env) |
+| `density` | string | No | `alloc` (dynamic frame allocation, default), `light` (0.5 img/s), `standard` (1), `dense` (2), `max` (5) (default: `DENSITY` env) |
 | `interpolation` | bool | No | `true` = FFmpeg `minterpolate` fills gaps inside each scene (default: `INTERPOLATION` env) |
 | `max_frames` | int | No | Legacy target; the director plan (clip length × density) now decides the frame count |
 | `steps` | int | No | Inference steps override |
@@ -259,7 +260,7 @@ IMAGE_TO_IMAGE_MODEL=black-forest-labs/FLUX.1-Kontext-dev
 
 # ── Generation Defaults ────────────────────────────────────────────────────
 CLIP_LENGTH=30                              # 10 | 20 | 30 seconds
-DENSITY=standard                            # light (0.5 img/s) | standard (1) | dense (2) | max (5)
+DENSITY=alloc                               # alloc (director allocates, default) | light (0.5 img/s) | standard (1) | dense (2) | max (5)
 INTERPOLATION=true                          # true = FFmpeg minterpolate inside each scene
 GENERATION_MODE=quality                     # fast | quality
 FRAME_DELAY=8.0                             # Seconds between frames (GPU thermal management)
@@ -290,7 +291,17 @@ BASE_MODEL=stabilityai/stable-diffusion-2-1
 | `standard` | 1 | 10 | 20 | 30 |
 | `dense` | 2 | 20 | 40 | 60 |
 | `max` | 5 | 50 | 100 | 150 |
+| `alloc` | up to 2 (ceiling) | up to 20 | up to 40 | up to 60 |
 
+- **Dynamic frame allocation** (`alloc`, default): the LLM writes a scene outline (one action, action
+  states, importance). Code gives a still scene 1 image and an action scene 2-8 images, and drops the
+  weakest scenes when the budget is small.
+- **Scene change and emotion**: each scene reads the lyric line sung in its time window. The scene gets
+  a new place or clearly new shot, a feeling word (`emotion`), a slow camera move (`zoom_in`, `zoom_out`,
+  `pan_left`, `pan_right`) and an insert shot with no character in the middle of the clip. Code keeps
+  camera moves varied. A change of feeling group (for example sad to happy) uses `fade_black`.
+  Stage 4 gives each scene a static colour mood from its feeling word and adds a 0.4 s fade-in from black.
+  Flash/zoom effects still fire only at the major audio moments.
 - **FFmpeg interpolation** (`interpolation` / `INTERPOLATION` env): `minterpolate` fills the frames between
   two generated images **inside one scene only**. It never interpolates across a scene cut. If FFmpeg is
   missing or fails, Stage 4 holds the image instead (no crash).

@@ -146,7 +146,7 @@ def get_config():
         "whisper_model_size": os.environ.get("WHISPER_MODEL_SIZE", "base"),
         "clip_length_default": int(float(os.environ.get("CLIP_LENGTH", "30"))),
         "clip_length_options": list(VALID_CLIP_LENGTHS),
-        "density_default": os.environ.get("DENSITY", "standard"),
+        "density_default": os.environ.get("DENSITY", "alloc"),
         "density_options": DENSITY_IMAGES_PER_SECOND,
         "interpolation_default": os.environ.get("INTERPOLATION", "true").lower() in ("1", "true", "yes", "on"),
         "ffmpeg_available": ffmpeg_available(),
@@ -214,9 +214,9 @@ async def generate_video(
     except (TypeError, ValueError):
         raise HTTPException(400, "clip_start must be a number of seconds")
 
-    # Density: light | standard | dense | max
+    # Density: light | standard | dense | max | alloc
     if density is None:
-        density = os.environ.get("DENSITY", "standard")
+        density = os.environ.get("DENSITY", "alloc")
     density = str(density).strip().lower()
     if density not in DENSITY_IMAGES_PER_SECOND:
         raise HTTPException(400, f"density must be one of {list(DENSITY_IMAGES_PER_SECOND.keys())}")
@@ -542,7 +542,7 @@ async def test_stage2(
         if clip_length not in VALID_CLIP_LENGTHS:
             raise HTTPException(400, f"clip_length must be one of {list(VALID_CLIP_LENGTHS)}")
         if density is None:
-            density = os.environ.get("DENSITY", "standard")
+            density = os.environ.get("DENSITY", "alloc")
         density = str(density).strip().lower()
         if density not in DENSITY_IMAGES_PER_SECOND:
             raise HTTPException(400, f"density must be one of {list(DENSITY_IMAGES_PER_SECOND.keys())}")

@@ -343,6 +343,7 @@ def analyze_audio(
 
     # ── Transcription (Whisper) ──────────────────────────────────────────────
     transcript = None
+    transcript_segments = []
     try:
         import tempfile
         import soundfile as sf
@@ -359,7 +360,24 @@ def analyze_audio(
             if tmp_wav and os.path.exists(tmp_wav):
                 os.remove(tmp_wav)
         transcript = result["text"].strip()
-        print(f"[Stage 1] Transcript: {transcript[:80]}{'...' if len(transcript) > 80 else ''}")
+        # Keep line times (relative to the slice audio) so Stage 2 can match
+        # each scene to the words that are sung during that scene.
+        for seg in (result.get("segments") or []):
+            txt = str(seg.get("text") or "").strip()
+            if not txt:
+                continue
+            try:
+                a = float(seg.get("start") or 0.0)
+                b = float(seg.get("end") or a)
+            except (TypeError, ValueError):
+                a, b = 0.0, 0.0
+            transcript_segments.append({
+                "start": round(a, 2),
+                "end": round(b, 2),
+                "text": txt,
+            })
+        print(f"[Stage 1] Transcript: {transcript[:80]}{'...' if len(transcript) > 80 else ''}"
+              f" ({len(transcript_segments)} timed lines)")
     except Exception as e:
         print(f"[Stage 1] Whisper transcription failed: {e}")
 
@@ -447,6 +465,7 @@ def analyze_audio(
         mfcc_mean=mfcc_mean,
         zero_crossing_rate=zcr,
         transcript=transcript,
+        transcript_segments=transcript_segments or None,
         detected_mood=detected_mood,
         energy_sections=energy_sections,
         downbeat_times=downbeat_times,

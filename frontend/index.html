@@ -778,6 +778,49 @@
       font-style: italic;
     }
 
+    .scene-plan {
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      padding: 0.65rem 0.85rem;
+      margin-bottom: 0.85rem;
+      display: none;
+    }
+    .scene-plan .sp-title {
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text3);
+      margin-bottom: 0.4rem;
+    }
+    .scene-plan .sp-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.5rem;
+      padding: 0.3rem 0;
+      border-top: 1px solid var(--border);
+      font-size: 0.78rem;
+      color: var(--text2);
+    }
+    .scene-plan .sp-row:first-of-type { border-top: none; }
+    .scene-plan .sp-num {
+      color: var(--accent);
+      font-weight: 700;
+      min-width: 1.1rem;
+    }
+    .scene-plan .sp-time {
+      color: var(--text3);
+      font-variant-numeric: tabular-nums;
+      min-width: 4.6rem;
+    }
+    .scene-plan .sp-emotion {
+      color: var(--orange);
+      font-weight: 600;
+      min-width: 4.5rem;
+    }
+    .scene-plan .sp-desc { flex: 1 1 12rem; }
+
     .stats-grid {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -952,7 +995,7 @@
   <header>
     <div>
       <div class="logo"><span class="logo-mark">◈</span>AudioStory</div>
-      <div class="tagline">30 seconds of audio → beat-synced AI video</div>
+      <div class="tagline">30 seconds of audio → an emotion-driven AI story video</div>
     </div>
     <div class="backend-pill">
       <span class="sdot" id="statusDot"></span>
@@ -1037,7 +1080,7 @@
         </div>
         <div class="mode-opt" id="modeQuality" onclick="setMode('quality')">
           <div class="mlabel">Quality <span class="badge badge-quality">High fidelity</span></div>
-          <div class="mdesc">More steps · img-to-img inheritance chain · ComfyUI local</div>
+          <div class="mdesc">More steps · character memory (IP-Adapter) · new place and shot each scene · ComfyUI local</div>
         </div>
       </div>
 
@@ -1124,11 +1167,11 @@
       <div class="picker-row" id="densityRow">
         <span class="picker-label">Frame density</span>
         <button type="button" class="pick-btn density-btn" data-density="light" onclick="setDensity('light')">Light<small>0.5 img/s</small></button>
-        <button type="button" class="pick-btn density-btn selected" data-density="standard" onclick="setDensity('standard')">Standard<small>1 img/s</small></button>
+        <button type="button" class="pick-btn density-btn" data-density="standard" onclick="setDensity('standard')">Standard<small>1 img/s</small></button>
         <button type="button" class="pick-btn density-btn" data-density="dense" onclick="setDensity('dense')">Dense<small>2 img/s</small></button>
         <button type="button" class="pick-btn density-btn" data-density="max" onclick="setDensity('max')">Max<small>5 img/s</small></button>
-        <button type="button" class="pick-btn density-btn" data-density="alloc" onclick="setDensity('alloc')">Dynamic<small>director allocates</small></button>
-        <span class="picker-note" id="budgetNote">30s × 1 img/s ≈ 30 generated images. Higher density needs a more capable PC.</span>
+        <button type="button" class="pick-btn density-btn selected" data-density="alloc" onclick="setDensity('alloc')">Dynamic<small>recommended · director allocates</small></button>
+        <span class="picker-note" id="budgetNote">Dynamic allocation: director spends up to 60 images — still shots 1 image, action shots more, weak scenes may be dropped.</span>
       </div>
 
       <div class="interp-row">
@@ -1216,6 +1259,7 @@
     </div>
 
     <div class="story-text" id="storyText" style="display:none"></div>
+    <div class="scene-plan" id="scenePlan"></div>
 
     <div class="result-actions">
       <button class="btn btn-secondary" id="downloadBtn">⬇ Download video</button>
@@ -1302,7 +1346,7 @@ let selectedFile     = null;
 let croppedBlob      = null;   // Set when slicer is used
 let generationMode   = 'quality';   // Quality mode is the primary workflow
 let clipLength       = 30;     // 10 | 20 | 30 seconds
-let density          = 'standard'; // light | standard | dense | max | alloc (dynamic frame allocation)
+let density          = 'alloc';    // alloc (dynamic frame allocation) | light | standard | dense | max
 let interpolation    = true;   // FFmpeg interpolation inside scenes
 const DENSITY_IPS    = { light: 0.5, standard: 1, dense: 2, max: 5, alloc: 2 };
 let _shownThumbs     = 0;
@@ -1798,7 +1842,7 @@ function updateBudgetNote() {
   if (!el) return;
   const n = Math.max(2, Math.round(clipLength * DENSITY_IPS[density]));
   if (density === 'alloc') {
-    el.textContent = `Dynamic allocation: director spends up to ${n} images — still shots 1 image, action shots (blink, arm raise) more, weak scenes may be dropped.`;
+    el.textContent = `Dynamic allocation: director spends up to ${n} images on a ${clipLength}s clip — still shots get 1 image, action shots (blink, arm raise) more, weak scenes may be dropped. Each scene gets a new place, shot, camera move and feeling from the lyric line.`;
     return;
   }
   el.textContent = `${clipLength}s × ${DENSITY_IPS[density]} img/s ≈ ${n} generated images. Higher density needs a more capable PC.`;
@@ -2143,11 +2187,18 @@ function showResults(result, testResult = null, jobData = null) {
       ? (window.backendConfig.use_comfyui ? `ComfyUI (${window.backendConfig.comfyui_model || 'local'})` : 'HuggingFace')
       : '—';
 
+    const params = (jobData && jobData.params) || {};
+    const densityLabel = (result.density || params.density) === 'alloc'
+      ? 'Dynamic'
+      : (result.density || params.density || '—');
+    const clipLen = result.clip_length || params.clip_length;
     document.getElementById('statsGrid').innerHTML = [
       ['Job ID',   result.job_id],
       ['Mode',     result.generation_mode],
       ['Style',    result.style],
       ['Mood',     result.mood_detected],
+      ['Density',  densityLabel],
+      ['Clip',     clipLen ? `${clipLen}s` : '—'],
       ['Scenes',   result.total_scenes],
       ['Frames',   result.total_frames],
       ['Time',     `${result.processing_time_seconds}s`],
@@ -2162,7 +2213,10 @@ function showResults(result, testResult = null, jobData = null) {
     };
 
     const fill = (job) => {
-      if (job.storyboard) document.getElementById('storyboardJson').textContent = JSON.stringify(job.storyboard, null, 2);
+      if (job.storyboard) {
+        document.getElementById('storyboardJson').textContent = JSON.stringify(job.storyboard, null, 2);
+        renderScenePlan(job.storyboard);
+      }
       if (job.frameset)   document.getElementById('framesetJson').textContent   = JSON.stringify(job.frameset, null, 2);
       document.getElementById('jobDetailsJson').textContent = JSON.stringify(job, null, 2);
     };
@@ -2185,9 +2239,35 @@ function showResults(result, testResult = null, jobData = null) {
     ].map(([l, v]) => `<div class="stat"><span class="slabel">${l}</span><span class="svalue">${v}</span></div>`).join('');
 
     document.getElementById('storyboardJson').textContent = JSON.stringify(testResult.storyboard, null, 2);
+    renderScenePlan(testResult.storyboard);
     document.getElementById('framesetJson').textContent   = 'N/A — Stage 2 test only.';
     document.getElementById('jobDetailsJson').textContent = 'N/A — Stage 2 test only.';
   }
+}
+
+// Scene plan: one line per scene, so the user can see the place, feeling,
+// camera move and transition change from scene to scene.
+function renderScenePlan(sb) {
+  const el = document.getElementById('scenePlan');
+  if (!el) return;
+  const scenes = (sb && sb.scenes) || [];
+  if (!scenes.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  el.innerHTML = '<div class="sp-title">Scene plan</div>' + scenes.map((s, i) => {
+    const emo = s.emotion || s.mood || '';
+    const extra = [];
+    if (s.character_in_scene === false) extra.push('insert shot (no character)');
+    if (s.camera_move && s.camera_move !== 'still') extra.push('camera: ' + String(s.camera_move).replace('_', ' '));
+    if (i > 0 && s.transition_from_previous) extra.push('in: ' + String(s.transition_from_previous).replace('_', ' '));
+    return `<div class="sp-row">` +
+      `<span class="sp-num">${esc(s.scene_id)}</span>` +
+      `<span class="sp-time">${Number(s.start_time || 0).toFixed(1)}s–${Number(s.end_time || 0).toFixed(1)}s</span>` +
+      `<span class="sp-emotion">${esc(emo)}</span>` +
+      `<span class="sp-desc">${esc(s.setting || '')}${extra.length ? ' · ' + esc(extra.join(' · ')) : ''}</span>` +
+      `</div>`;
+  }).join('');
+  el.style.display = 'block';
 }
 
 // ════════════════════════════════════════════════════════════════

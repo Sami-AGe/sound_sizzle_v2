@@ -35,6 +35,7 @@ class AudioAnalysisResult(BaseModel):
     mfcc_mean: List[float]             # 13 values, timbral texture
     zero_crossing_rate: float          # noisiness / vocal presence indicator
     transcript: Optional[str]          # lyrics if detected
+    transcript_segments: Optional[List[dict]] = None  # [{start, end, text}] in clip time
     detected_mood: str                 # derived mood label (see mood detection)
     energy_sections: List[dict]        # [{start, end, avg_energy, label}]
     downbeat_times: Optional[List[float]] = None      # approximate bar starts
@@ -106,6 +107,9 @@ class Scene(BaseModel):
     mood: str                          # emotional tone of this scene
     color_palette: str                 # visual color description
     transition_from_previous: str      # how this scene enters (cut/fade/glitch)
+    emotion: Optional[str] = None               # one feeling word for the lyric line in this scene
+    character_in_scene: Optional[bool] = None  # False = insert shot with no character
+    camera_move: Optional[str] = None          # zoom_in | zoom_out | pan_left | pan_right | still
     frames: List[FrameDirective]
 
 class Storyboard(BaseModel):
@@ -139,6 +143,8 @@ class GeneratedFrame(BaseModel):
     prompt_used: str
     strength_used: Optional[float] = None
     transition_from_previous: Optional[str] = None  # Task H: carried from Scene for scene-boundary effects
+    camera_move: Optional[str] = None               # slow camera move for the whole scene
+    emotion: Optional[str] = None                   # per-scene feeling word, drives the scene colour mood
 
 class GeneratedFrameSet(BaseModel):
     job_id: str

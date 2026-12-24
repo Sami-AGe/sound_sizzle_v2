@@ -63,6 +63,57 @@ SYSTEM_PROMPT = (
     "Raw JSON object only."
 )
 
+VALID_TRANSITIONS = {"glitch_cut", "hard_cut", "flash_cut", "dissolve", "fade_black"}
+VALID_CAMERA_MOVES = {"zoom_in", "zoom_out", "pan_left", "pan_right", "still"}
+
+# When the image budget gives a scene more frames than the LLM wrote action
+# states for, these short states fill the rest so the motion still makes sense.
+_FALLBACK_STATES = {
+    "small": ["eyes half closed", "eyes closed"],
+    "medium": ["arm lowered", "arm halfway up", "arm raised high"],
+    "large": ["mid step", "right foot forward", "left foot forward", "body half turned"],
+}
+
+# Feeling groups: a change from one group to another is a real emotional turn.
+_EMOTION_GROUPS = {
+    "happy": "warm", "joyful": "warm", "hopeful": "warm", "romantic": "warm",
+    "energetic": "warm", "sad": "cool", "lonely": "cool", "nostalgic": "cool",
+    "peaceful": "cool", "dark": "cool", "angry": "intense", "tense": "intense",
+}
+_CAMERA_CYCLE = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
+
+
+def _emotion_group(emotion: str) -> str:
+    key = str(emotion or "").strip().lower()
+    for word, group in _EMOTION_GROUPS.items():
+        if word in key:
+            return group
+    return ""
+
+
+def _diversify_camera_moves(moves):
+    """Keeps camera work varied: no two scenes in a row use the same move,
+    and the video never stays still twice in a row."""
+    out = []
+    used = 0
+    for i, move in enumerate(moves):
+        m = str(move or "still").strip().lower()
+        if m not in VALID_CAMERA_MOVES:
+            m = "still"
+        if i > 0 and (m == out[-1] or (m == "still" and out[-1] == "still")):
+            picked = m
+            for k in range(len(_CAMERA_CYCLE)):
+                cand = _CAMERA_CYCLE[(used + k) % len(_CAMERA_CYCLE)]
+                if cand != out[-1]:
+                    picked = cand
+                    used += k + 1
+                    break
+            m = picked
+        elif m != "still":
+            used += 1
+        out.append(m)
+    return out
+
 
 def generate_character_anchor(
     audio_data: AudioAnalysisResult,
@@ -486,8 +537,9 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
     into a normal Storyboard (same schema as the normal path)."""
     from director import allocate_dynamic_frames, build_alloc_plan, default_transition
     from models.schemas import FrameDirective, FrameType, Scene, GenerationMode
+    from utils.prompt_builder import emotion_visual_hint, lyric_emotion_for_window
 
-    valid_transitions = {"glitch_cut", "hard_cut", "flash_cut", "dissolve"}
+    valid_transitions = VALID_TRANSITIONS
     llm_scenes = outline.get("scenes") or []
     if not isinstance(llm_scenes, list):
         llm_scenes = []
@@ -500,7 +552,6 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
         except (TypeError, ValueError):
             pass
 
-    specs = []
     content_by_id = {}
     for i, cand in enumerate(candidates):
         sc = by_id.get(cand["scene_id"])
@@ -519,37 +570,108 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
             importance = int(sc.get("importance") or 3)
         except (TypeError, ValueError):
             importance = 3
+        emotion = str(sc.get("emotion") or sc.get("mood") or "").strip()
+        if not emotion:
+            # Follow the words of the song when the LLM gave no feeling.
+            emotion = lyric_emotion_for_window(
+                audio_data, cand["start_time"], cand["end_time"]
+            )
+        camera_move = str(sc.get("camera_move") or "still").strip().lower()
+        if camera_move not in VALID_CAMERA_MOVES:
+            camera_move = "still"
+        char_flag = str(sc.get("character_in_scene") or "yes").strip().lower()
+        no_char = char_flag in ("no", "false", "none", "0")
+        if no_char:
+            action_type = "still"
+            states = []   # an insert shot spends 1 image
+        content_by_id[cand["scene_id"]] = {
+            "scene": sc,
+            "states": states,
+            "action_type": action_type,
+            "importance": max(1, min(5, importance)),
+            "emotion": emotion,
+            "camera_move": camera_move,
+            "no_char": no_char,
+        }
+
+    # Guarantee one middle insert shot (no character) when the clip has 3+
+    # candidate scenes and the LLM did not write one.
+    if len(candidates) >= 3 and not any(content_by_id[c["scene_id"]]["no_char"]
+                                        for c in candidates):
+        mid_sid = candidates[len(candidates) // 2]["scene_id"]
+        info = content_by_id[mid_sid]
+        sc = info["scene"]
+        setting = str(sc.get("setting") or "empty landscape").strip()
+        hint = (emotion_visual_hint(info.get("emotion"))
+                or str(sc.get("color_palette") or "").strip()
+                or "soft cinematic light")
+        info["no_char"] = True
+        info["cutaway_prompt"] = _limit_words(f"{setting}, no people, {hint}", 20)
+        info["action_type"] = "still"
+        info["states"] = []
+
+    specs = []
+    for cand in candidates:
+        info = content_by_id[cand["scene_id"]]
         specs.append({
             "scene_id": cand["scene_id"],
             "start_time": cand["start_time"],
             "end_time": cand["end_time"],
-            "action_type": action_type,
-            "importance": max(1, min(5, importance)),
-            "n_states": len(states),
+            "action_type": info["action_type"],
+            "importance": info["importance"],
+            "n_states": len(info["states"]),
         })
-        content_by_id[cand["scene_id"]] = {"scene": sc, "states": states}
 
     allocation = allocate_dynamic_frames(specs, budget)
     kept_ids = {a["scene_id"] for a in allocation}
     dropped = [s["scene_id"] for s in specs if s["scene_id"] not in kept_ids]
+
+    # Insert shots (no character) must not be first, last or next to each other.
+    kept_seq = [a["scene_id"] for a in allocation]
+    prev_cutaway = False
+    for idx, sid in enumerate(kept_seq):
+        info = content_by_id.get(sid, {})
+        is_cut = bool(info.get("no_char"))
+        if is_cut and (idx == 0 or idx == len(kept_seq) - 1 or prev_cutaway):
+            info["no_char"] = False
+            is_cut = False
+        prev_cutaway = is_cut
+
     plan = build_alloc_plan(audio_data, clip_length, allocation)
+
+    # Keep the camera work varied across the kept scenes.
+    kept_moves = _diversify_camera_moves(
+        [content_by_id.get(sid, {}).get("camera_move") for sid in kept_seq]
+    )
+    for sid, mv in zip(kept_seq, kept_moves):
+        if sid in content_by_id:
+            content_by_id[sid]["camera_move"] = mv
 
     print(f"[Stage 2] Alloc decision: budget {budget} images -> {plan.total_images} images, "
           f"{len(plan.scenes)} scene(s) kept, dropped {dropped if dropped else 'none'}")
+    cutaways = [sid for sid in kept_seq if content_by_id.get(sid, {}).get("no_char")]
+    print(f"[Stage 2] Insert shots (no character): {cutaways if cutaways else 'none'}")
     for a in allocation:
         print(f"[Stage 2]   scene {a['scene_id']}: {a['action_type']} ({a['profile']}) -> "
               f"{a['frames']} image(s), strength={a['strength']}, "
               f"time {a['start_time']:.2f}-{a['end_time']:.2f}s")
 
     new_scenes = []
+    prev_emotion = ""
     for s_idx, p_scene in enumerate(plan.scenes):
         src = content_by_id.get(p_scene.scene_id, {})
         sc = src.get("scene", {})
         states = src.get("states", [])
+        info = content_by_id.get(p_scene.scene_id, {})
+        no_char = bool(info.get("no_char"))
+        emotion = str(info.get("emotion") or "").strip()
         setting = str(sc.get("setting") or "a vivid cinematic environment").strip()
         narrative = str(sc.get("narrative") or f"Scene {s_idx + 1}").strip()
-        mood = str(sc.get("mood") or audio_data.detected_mood or "neutral").strip()
-        palette = str(sc.get("color_palette") or "rich cinematic colors").strip()
+        mood = (emotion or str(sc.get("mood") or "").strip()
+                or audio_data.detected_mood or "neutral").strip()
+        palette = (str(sc.get("color_palette") or "").strip()
+                   or emotion_visual_hint(emotion)
+                   or "rich cinematic colors").strip()
         llm_transition = sc.get("transition_from_previous")
         if s_idx == 0:
             transition = llm_transition if llm_transition in valid_transitions else "dissolve"
@@ -557,6 +679,13 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
             transition = llm_transition
         else:
             transition = default_transition(audio_data, p_scene.start_time)
+        # A real turn in feeling (for example sad -> happy) gets a fade through
+        # black, so the viewer feels the scene change.
+        if (s_idx > 0 and transition in ("dissolve", "hard_cut")
+                and _emotion_group(prev_emotion) and _emotion_group(emotion)
+                and _emotion_group(prev_emotion) != _emotion_group(emotion)):
+            transition = "fade_black"
+        prev_emotion = emotion
         scene_seed = (p_scene.scene_id * 7919 + 104729) % 2147483647
         camera_angle = str(sc.get("shot") or sc.get("camera_angle") or "").strip() or None
         subject_pose = str(sc.get("subject_pose") or "").strip() or None
@@ -565,6 +694,15 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
                      or f"{setting}, {camera_angle or 'medium shot'}, "
                         f"{subject_pose or 'standing'}, {lighting or 'soft light'}")
         kf_prompt = _limit_words(kf_prompt, 22)
+        if no_char:
+            # Insert shot: no character anchor, no pose/framing lead tags.
+            cut_prompt = str(info.get("cutaway_prompt") or "").strip()
+            if not cut_prompt:
+                cut_prompt = re.sub(r"\{+\s*character_anchor\s*\}+[, ]*", "", kf_prompt).strip()
+                cut_prompt = _limit_words(cut_prompt, 22)
+            kf_prompt = cut_prompt or _limit_words(f"{setting}, no people, {palette}", 20)
+            subject_pose = None
+            camera_angle = None
 
         frames = []
         for j, slot in enumerate(plan.frames_for_scene(p_scene.scene_id)):
@@ -582,7 +720,12 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
                     what_changes="keyframe",
                 ))
             else:
-                state = states[j - 1] if (j - 1) < len(states) else "small pose change"
+                if (j - 1) < len(states):
+                    state = states[j - 1]
+                else:
+                    fb = _FALLBACK_STATES.get(p_scene.profile or "small",
+                                              ["small pose change"])
+                    state = fb[(j - 1 - len(states)) % len(fb)]
                 if generation_mode == "fast":
                     frames.append(FrameDirective(
                         frame_id=slot.frame_id,
@@ -613,8 +756,15 @@ def _build_alloc_storyboard(outline, audio_data, anchor, candidates, budget,
             mood=mood,
             color_palette=palette,
             transition_from_previous=transition,
+            emotion=emotion or mood,
+            character_in_scene=not no_char,
+            camera_move=info.get("camera_move") or "still",
             frames=frames,
         ))
+        print(f"[Stage 2]   scene {s_idx + 1}: {p_scene.start_time:.1f}-{p_scene.end_time:.1f}s "
+              f"| feeling={emotion or mood or '?'} | camera={info.get('camera_move') or 'still'} "
+              f"| in={transition} | {'insert shot' if no_char else 'character'} "
+              f"| place: {setting[:70]}")
 
     main_story = str(outline.get("main_story") or "A short visual story.").strip()
     storyboard = Storyboard(
@@ -658,9 +808,11 @@ def _apply_frame_plan(storyboard, frame_plan, generation_mode, audio_data, ancho
     """
     from models.schemas import FrameDirective, FrameType, Scene, GenerationMode
     from director import default_transition
+    from utils.prompt_builder import emotion_visual_hint
 
-    valid_transitions = {"glitch_cut", "hard_cut", "flash_cut", "dissolve"}
+    valid_transitions = VALID_TRANSITIONS
     clip_length = frame_plan.clip_length
+    prev_emotion = ""
 
     # Index LLM content
     llm_scenes = list(storyboard.scenes or [])
@@ -690,7 +842,17 @@ def _apply_frame_plan(storyboard, frame_plan, generation_mode, audio_data, ancho
         setting = (getattr(llm_scene, "setting", None) or "a vivid cinematic environment").strip()
         narrative = (getattr(llm_scene, "narrative", None) or "").strip()
         mood = (getattr(llm_scene, "mood", None) or audio_data.detected_mood or "neutral").strip()
-        palette = (getattr(llm_scene, "color_palette", None) or "rich cinematic colors").strip()
+        emotion = (getattr(llm_scene, "emotion", None) or mood).strip()
+        palette = (getattr(llm_scene, "color_palette", None)
+                   or emotion_visual_hint(mood)
+                   or "rich cinematic colors").strip()
+        char_flag = getattr(llm_scene, "character_in_scene", None) if llm_scene else None
+        if isinstance(char_flag, str):
+            char_flag = char_flag.strip().lower() not in ("no", "false", "none", "0")
+        camera_move = getattr(llm_scene, "camera_move", None) if llm_scene else None
+        camera_move = str(camera_move).strip().lower() if camera_move else "still"
+        if camera_move not in VALID_CAMERA_MOVES:
+            camera_move = "still"
 
         # Transition: LLM value if valid, else audio-driven fallback
         llm_transition = getattr(llm_scene, "transition_from_previous", None) if llm_scene else None
@@ -700,6 +862,11 @@ def _apply_frame_plan(storyboard, frame_plan, generation_mode, audio_data, ancho
             transition = llm_transition
         else:
             transition = default_transition(audio_data, p_scene.start_time)
+        if (s_idx > 0 and transition in ("dissolve", "hard_cut")
+                and _emotion_group(prev_emotion) and _emotion_group(emotion)
+                and _emotion_group(prev_emotion) != _emotion_group(emotion)):
+            transition = "fade_black"
+        prev_emotion = emotion
 
         # Scene seed: keep LLM seed, else a stable deterministic value for Fast mode
         scene_seed = getattr(llm_scene, "scene_seed", None) if llm_scene else None
@@ -778,8 +945,15 @@ def _apply_frame_plan(storyboard, frame_plan, generation_mode, audio_data, ancho
             mood=mood,
             color_palette=palette,
             transition_from_previous=transition,
+            emotion=emotion,
+            character_in_scene=char_flag,
+            camera_move=camera_move,
             frames=new_frames,
         ))
+
+    moves = _diversify_camera_moves([s.camera_move for s in new_scenes])
+    for sc, mv in zip(new_scenes, moves):
+        sc.camera_move = mv
 
     storyboard.scenes = new_scenes
     storyboard.total_scenes = len(new_scenes)
